@@ -1,133 +1,163 @@
-# openshell backend for Hermes
+# OpenShell terminal backend for Hermes
 
-Runs Hermes' terminal, file and code tools inside an OpenShell sandbox instead of on
-the host. OpenShell owns the isolation (Landlock filesystem rules, seccomp, gateway
-egress policy); Hermes just drives an exec channel into it.
+A Hermes Agent terminal backend that runs the terminal, file and code tools inside an
+[NVIDIA OpenShell](https://github.com/NVIDIA/OpenShell) sandbox rather than on the host.
+OpenShell enforces the isolation (Landlock filesystem rules, seccomp, gateway egress
+policy). The plugin creates and tracks sandboxes and runs commands in them.
+
+## Install
+
+Requires Hermes >= 0.22.5 and the `openshell` CLI (on `PATH` or at
+`~/.local/bin/openshell`), signed in to a running gateway.
+
+```bash
+git clone git@github.com:maxdubrinsky/hermes-openshell-backend.git "$HERMES_HOME/plugins/openshell"
+hermes plugins enable openshell
+hermes config set terminal.backend openshell
+hermes config set terminal.openshell_image <image>   # or terminal.openshell_sandbox <name>
+```
 
 ## Modes
 
 | Mode | Config | Sandbox |
 |---|---|---|
-| fixed | `terminal.openshell_sandbox: <name>` | one sandbox you created out of band, shared by every session; never created/stopped/deleted by Hermes |
-| per-session | `terminal.openshell_image: <image>` | one sandbox per Hermes session key, created from the image on first use; wins over `openshell_sandbox` |
+| fixed | `openshell_sandbox: <name>` | One sandbox you create yourself, shared by every session. Hermes never creates, stops or deletes it. |
+| per-session | `openshell_image: <image>` | One sandbox per Hermes session, created from the image on first use. Takes precedence over `openshell_sandbox`. |
 
-Per-session keys are Hermes' own container keys: desktop/gateway sessions get
-`session:<key>`, CLI/cron runs share `default`, and delegated subagents resolve to their
-parent's key, so they share its sandbox. Names are deterministic
-(`<prefix>-<sha256(profile, key)[:12]>`), so a restarted Hermes reattaches instead of leaking.
+Per-session sandboxes are keyed by Hermes' container key. Desktop and gateway sessions
+get `session:<key>`, CLI and cron runs share `default`, and delegated subagents use their
+parent's key, so **subagents share the parent's sandbox**. The boundary is per session,
+not per agent.
+
+Names are `<prefix>-<sha256(profile, key)[:12]>`, so a restarted Hermes reattaches to its
+sandboxes instead of leaking new ones.
+
+## Configuration
+
+All keys live under `terminal:` in the profile config.
 
 ```yaml
 terminal:
   backend: openshell
-  openshell_image: openshell-docs-registry:5000/nhx-unit-tests:c43ca48f3
-  openshell_policy: ~/.hermes/openshell/nhx-dev-policy.yaml   # CLI schema (snake_case)
-  openshell_workdir: /workspace   # exec --workdir + default cwd (default /sandbox)
-  openshell_prefix: hx
-  openshell_idle: keep            # idle/session cleanup: keep | stop
-  openshell_ttl_hours: 48         # background reap of unused sandboxes (0 = never)
+  openshell_image: registry.example.com/my-dev-image:latest
+  openshell_policy: ~/.hermes/openshell/policy.yaml  # OpenShell CLI policy (snake_case schema)
+  openshell_workdir: /workspace   # exec --workdir and default cwd (default /sandbox)
+  openshell_prefix: hx            # sandbox name prefix
+  openshell_gateway: ""           # gateway name, if not the CLI default
+  openshell_idle: keep            # on idle/session cleanup: keep | stop
+  openshell_ttl_hours: 48         # delete sandboxes unused this long (0 = never)
+  openshell_ready_timeout: 300    # seconds to wait for Ready
   openshell_providers: []         # credential providers to attach (--provider)
   openshell_env: {}               # non-secret env (--env)
-  openshell_policy_advisor: true  # give the agent http://policy.local (default true)
-  openshell_approval_mode: manual # manual | auto (OpenShell's proposal_approval_mode)
+  openshell_policy_advisor: true  # expose http://policy.local to the agent
+  openshell_approval_mode: manual # manual | auto (OpenShell proposal_approval_mode)
   container_cpu: 4                # --cpu
-  container_memory: 16384         # --memory, MB
-  container_persistent: true      # false: delete the session's sandbox on cleanup
+  container_memory: 16384         # --memory, in MB
+  container_persistent: true      # false deletes the session's sandbox on cleanup
 ```
 
-## Policy advisor (network access requests)
+The policy file uses the CLI schema (`filesystem_policy`, `network_policies`), not the
+camelCase SDK schema. The CLI rejects the SDK form with `unknown field 'filesystem'`.
 
-Every per-session sandbox gets `agent_policy_proposals_enabled=true` and
-`proposal_approval_mode` applied right after it is Ready (`SessionSandboxes.apply_settings`,
-once per sandbox per process; a reattached sandbox is re-checked). That gives the agent a
-capability API at `http://policy.local` — no network rule needed:
-
-| Route | Answers |
-|---|---|
-| `GET /v1/policy/current` | effective policy (including provider-contributed rules) |
-| `GET /v1/denials?last=10` | recent denials, newest first, query strings redacted |
-| `POST /v1/proposals` | submit an add-rule proposal, returns chunk ids |
-| `GET /v1/proposals/{id}` / `…/wait?timeout=300` | pending/approved/rejected; `/wait` until decided |
-
-The agent side is the `sandbox-policy-requests` skill (`~/.hermes/skills/`): diagnose from
-`/v1/denials`, propose one method on the narrowest path, wait, narrow once if rejected.
-
-The in-chat approval path is the plugin's own tool, `sandbox_request_access` (toolset
-`sandbox_network`, see `policy_tool.py`): the agent passes host/binary/method/path/intent, the
-tool submits the proposal, shows the operator the rule **and the prover verdict** as a normal
-chat prompt, and only on an explicit yes runs `openshell rule approve` and waits for
-`policy_reloaded`. It blocks on the prompt, so the agent cannot grant itself access — and in a
-session where nobody can answer it leaves the proposal pending instead of deciding. The panel
-below is for everything the agent did *not* ask through the tool: OpenShell's own L4 drafts,
-and proposals from sessions that were unattended when they asked.
-
-OpenShell also drafts proposals by itself from blocked connections, so a sandbox whose policy
-denies a host will show pending drafts even when the agent never asks. Review them with
-`openshell rule get <sandbox> --status pending`, then `rule approve <sandbox> --chunk-id <id>`
-or `rule reject <sandbox> --chunk-id <id> --reason "…"`.
-
-`~/.hermes/openshell/policy-watch/` is the operator's live surface for that queue —
-`server.py` polls every managed sandbox and serves `pending.html` on 127.0.0.1:8797 with
-approve/reject buttons:
-
-```bash
-python3 ~/.hermes/openshell/policy-watch/server.py --owner default   # --port 8797
-```
-
-Two things to know:
-
-- **Drafts are L4** (binary → host:port, no method/path). Approving one is wider than the
-  agent-proposed L7 rules; prefer re-scoping by hand when the draft is broader than the task.
-- **The in-image guide does not install** under this filesystem policy: the supervisor logs
-  `Failed to install sandbox agent skill on toggle-on error=Read-only file system`. With
-  `read_only: /`, OpenShell cannot create `/etc/openshell/skills` (the Landlock rule only
-  helps if the image already ships that directory). The Hermes-side skill is the instruction
-  channel for that reason.
-
-Env overrides win over config: `OPENSHELL_SANDBOX`, `OPENSHELL_GATEWAY`, `OPENSHELL_IMAGE`.
-The `image` Hermes passes to backends is ignored; only `openshell_image` picks the image.
+`OPENSHELL_SANDBOX`, `OPENSHELL_GATEWAY` and `OPENSHELL_IMAGE` override config. The
+`image` argument Hermes passes to backends is ignored. Only `openshell_image` selects
+the image.
 
 ## Lifecycle
 
-| Event | per-session behaviour |
+| Event | Per-session behavior |
 |---|---|
-| first command of a session | `get` → create (`--detach`) / `start` if Stopped / replace if Error/Completed, then wait for Ready |
-| idle reaper / session close (`cleanup()`) | `openshell_idle`: keep (default) or stop |
-| `cleanup(force_remove=True)` | delete |
-| every 30 min per process | delete sandboxes unused for `openshell_ttl_hours` |
+| First command in a session | Get the sandbox, create it (`--detach`) if missing, start it if Stopped, replace it if Error/Completed, then wait for Ready |
+| Idle reaper or session close | `openshell_idle`: keep (default) or stop |
+| `cleanup(force_remove=True)` | Delete |
+| Every 30 minutes, per process | Delete sandboxes unused for `openshell_ttl_hours` |
 
-**What survives `stop`:** on the kubernetes driver only the sandbox volume `/sandbox`
-persists; the image filesystem (including `/workspace`) resets on start, and suspend /
-resume are not supported. That is why `keep` is the default.
+On the Kubernetes driver only the `/sandbox` volume survives a stop. The image
+filesystem, including anything under `/workspace`, resets on start, and the driver has
+no suspend/resume. That is why `keep` is the default.
 
-`last_used` lives in `$HERMES_HOME/openshell/sessions.json` (file-locked, shared by CLI
-and gateway processes); sandboxes carry labels `hermes.managed=true`,
-`hermes.owner=<profile>` and annotations `hermes.task-key`, `hermes.image`.
+Sandboxes are labeled `hermes.managed=true` and `hermes.owner=<profile>`, with
+annotations `hermes.task-key` and `hermes.image`. Last-use times are stored in
+`$HERMES_HOME/openshell/sessions.json`, which is file-locked and shared between the CLI
+and gateway processes.
 
 ```bash
-hermes openshell list                    # this profile's per-session sandboxes
+hermes openshell list                      # this profile's per-session sandboxes
 hermes openshell prune [--ttl-hours N] [--dry-run]
-hermes openshell rm <name>... | --all    # only names this profile manages
+hermes openshell rm <name>... | --all      # only sandboxes this profile manages
 ```
+
+## Network access requests
+
+When `openshell_policy_advisor` is on, each per-session sandbox gets
+`agent_policy_proposals_enabled=true` and the configured `proposal_approval_mode` once it
+is Ready. Settings are applied once per sandbox per process and re-checked on reattach.
+The agent can then reach `http://policy.local` without a network rule:
+
+| Route | Returns |
+|---|---|
+| `GET /v1/policy/current` | Effective policy, including provider rules |
+| `GET /v1/denials?last=10` | Recent denials, newest first, query strings redacted |
+| `POST /v1/proposals` | Submits an add-rule proposal, returns chunk ids |
+| `GET /v1/proposals/{id}`, `.../wait?timeout=300` | Proposal status; `/wait` blocks until decided |
+
+The plugin also registers a tool, `sandbox_request_access` (toolset `sandbox_network`).
+The agent passes host, binary, method, path and intent. The tool submits the proposal
+and shows the operator the rule and the prover's verdict as a chat prompt. Only an
+explicit yes runs `openshell rule approve`, and the tool then waits for
+`policy_reloaded`. The agent can't approve its own request. In a session with nobody
+to answer, the proposal stays pending.
+
+OpenShell also drafts proposals on its own from blocked connections. Those drafts are L4
+(binary to host:port, with no method or path), so approving one opens more than an
+agent's L7 proposal does. Narrow it by hand if it's broader than the task needs:
+
+```bash
+openshell rule get <sandbox> --status pending
+openshell rule approve <sandbox> --chunk-id <id>
+openshell rule reject <sandbox> --chunk-id <id> --reason "..."
+```
+
+The agent works better with a skill that explains this flow: check `/v1/denials`, ask
+for one method on the narrowest path, and narrow once if rejected. No skill is included
+here.
+
+If the policy makes `/` read-only, OpenShell can't install its built-in agent guide (the
+supervisor logs `Read-only file system`) unless the image already has
+`/etc/openshell/skills`.
+
+## Operator dashboard API
+
+`dashboard/plugin_api.py` mounts at `/api/plugins/openshell-sandboxes/` on the Hermes
+backend while the plugin is enabled. It lists the profile's sandboxes and serves their
+pending and decided rules (with approve/reject), effective policy and revisions, and
+gateway logs. It goes through the existing authenticated Hermes connection, so the
+OpenShell gateway is never exposed. It refuses sandboxes this profile doesn't manage.
+The desktop UI that calls it is not in this repo.
 
 ## How commands run
 
-`openshell sandbox exec -n <sandbox> --workdir <workdir> --no-tty -- bash ...` per command.
-The environment calls `init_session()` in its constructor (as the built-in backends do):
-the session snapshot (`/tmp/hermes-snap-<session>.sh` in the sandbox) carries cwd and
-exported variables across calls even though every exec is a fresh process.
+Each command is `openshell sandbox exec -n <sandbox> --workdir <workdir> --no-tty -- bash ...`.
+The environment calls `init_session()` in its constructor, as the built-in backends do,
+so a snapshot at `/tmp/hermes-snap-<session>.sh` in the sandbox carries cwd and exported
+variables across calls.
 
 ## Layout
 
-- `sessions.py`: sandbox lifecycle (name, ensure, release, list, prune) over the
-  `openshell` CLI, with **no Hermes imports**, so another caller (a tool service that
-  provisions sandboxes per session) can reuse it.
-- `__init__.py`: the Hermes terminal backend (config, environment, provider).
-- `cli.py`: `hermes openshell` subcommands.
+| File | Contents |
+|---|---|
+| `sessions.py` | Sandbox lifecycle (naming, ensure, release, list, prune) over the `openshell` CLI. No Hermes imports, so other callers can reuse it. |
+| `__init__.py` | The terminal backend: config, environment, provider |
+| `cli.py` | `hermes openshell` subcommands |
+| `policy_tool.py` | The `sandbox_request_access` tool |
+| `sandbox_view.py` | Operator view behind the dashboard API (no Hermes or FastAPI imports) |
+| `dashboard/` | Dashboard API manifest and routes |
+| `tests/` | Unit tests for `sandbox_view.py` |
 
-## Limits worth knowing
+## Limitations
 
-- File tools go through `execute()`, so paths are sandbox paths. `MEDIA:` delivery of a
-  sandbox file needs `openshell sandbox download` first.
-- Anything the sandbox policy blocks (a host, a syscall, a path) fails as a command
-  error, which is the point.
-- `plugins.isolation: host` would make Hermes refuse the backend; it runs in-process.
+- File tools run in the sandbox, so paths are sandbox paths. To deliver a sandbox file
+  with `MEDIA:`, run `openshell sandbox download` first.
+- Anything the policy blocks (a host, a syscall, a path) fails as an ordinary command
+  error.
+- The backend runs in-process, so Hermes refuses it under `plugins.isolation: host`.
