@@ -1,0 +1,15 @@
+name: openshell
+label: OpenShell sandbox
+kind: backend
+version: 0.2.0
+author: local
+description: >
+  OpenShell sandbox terminal backend: the terminal, file and code tools run
+  inside an OpenShell sandbox, so the gateway's filesystem, syscall and egress
+  policy applies to everything the agent does. Either one shared sandbox
+  (`terminal.openshell_sandbox`) or one sandbox per session created from an
+  image (`terminal.openshell_image`), with TTL reaping and `hermes openshell`
+  list/prune/rm.
+requires_hermes: ">=0.22.5"
+provides_tools: []
+provides_hooks: []

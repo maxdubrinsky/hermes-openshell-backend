@@ -1,0 +1,8 @@
+{
+  "name": "openshell-sandboxes",
+  "label": "OpenShell Sandboxes",
+  "description": "Operator view of this profile's OpenShell sandboxes: network-rule drafts (approve/reject), effective policy and revisions, gateway logs. Backend for the desktop plugin of the same id.",
+  "version": "0.1.0",
+  "tab": {"hidden": true},
+  "api": "plugin_api.py"
+}
