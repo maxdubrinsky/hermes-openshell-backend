@@ -15,8 +15,8 @@ Two modes, picked by config:
 
 Per-session keys (all under ``terminal:``)::
 
-    openshell_image: openshell-docs-registry:5000/nhx-unit-tests:latest
-    openshell_policy: ~/.hermes/openshell/nhx-dev-policy.yaml
+    openshell_image: registry.example.com/my-dev-image:latest
+    openshell_policy: ~/.hermes/openshell/policy.yaml
     openshell_workdir: /workspace     # exec --workdir and default cwd (default /sandbox)
     openshell_prefix: hx              # sandbox name prefix
     openshell_idle: keep              # on idle/session cleanup: keep | stop
