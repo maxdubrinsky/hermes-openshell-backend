@@ -176,7 +176,10 @@ def _handler(args: dict, task_id: str | None = None, **_: Any) -> str:
     if rule is None:
         return _fail(problem)
     try:
-        from tools.terminal_tool_lifecycle import ensure_task_env
+        try:
+            from terminal_backends.lifecycle import ensure_task_env
+        except ImportError:
+            from tools.terminal_tool_lifecycle import ensure_task_env
         env = ensure_task_env(task_id)
     except Exception as exc:
         return _fail(f"no session environment: {exc}")

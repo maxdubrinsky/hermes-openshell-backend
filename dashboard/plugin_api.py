@@ -45,6 +45,7 @@ def _plugin_module(name: str):
 
 _sessions = _plugin_module("sessions")
 _view = _plugin_module("sandbox_view")
+_owner_mod = _plugin_module("owner")
 
 router = APIRouter()
 
@@ -76,11 +77,7 @@ def _exe() -> str:
 
 
 def _owner() -> str:
-    try:
-        from tools.terminal_tool_config import home_profile_name
-        return home_profile_name() or "default"
-    except Exception:
-        return "default"
+    return _owner_mod.profile_name()
 
 
 def _home() -> Path:

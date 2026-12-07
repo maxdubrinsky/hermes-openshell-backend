@@ -65,6 +65,9 @@ terminal:
   openshell_env: {}               # non-secret env (--env)
   openshell_policy_advisor: true  # expose http://policy.local to the agent
   openshell_approval_mode: manual # manual | auto (OpenShell proposal_approval_mode)
+  openshell_sync: true            # mirror attachments and caches into the sandbox
+  openshell_sync_base: /sandbox/.hermes  # where they land (must be writable)
+  openshell_export_max_mb: 50     # size cap for sandbox_export
   container_cpu: 4                # --cpu
   container_memory: 16384         # --memory, in MB
   container_persistent: true      # false deletes the session's sandbox on cleanup
@@ -102,6 +105,37 @@ and gateway processes.
 hermes openshell list                      # this profile's per-session sandboxes
 hermes openshell prune [--ttl-hours N] [--dry-run]
 hermes openshell rm <name>... | --all      # only sandboxes this profile manages
+```
+
+On a multiplexed gateway, core qualifies a non-default profile's session keys as
+`profile:<name>:...`. The plugin takes the owner from that prefix when present, so a
+sandbox is always labeled with the profile whose session created it.
+
+## Moving files
+
+| Direction | How |
+|---|---|
+| Host to sandbox, automatic | The profile's staging and cache dirs (`attachments/`, `images/`, `composer-pastes/`, `cache/*`) are mirrored to `openshell_sync_base`. Core rewrites attachment paths to that base before the agent sees them, so a PDF or zip dropped into the desktop opens with the agent's file tools. Changed files go up as one tar, checked at most every 5 seconds before a command runs; files removed on the host are removed in the sandbox. |
+| Sandbox to user | The `sandbox_export` tool (toolset `sandbox_files`) copies one file into the profile's document cache and returns `MEDIA:<host path>`, which every surface can deliver, the desktop included. |
+| Operator, either way | `hermes openshell download <target> <sandbox_path> [dest]` and `hermes openshell upload <target> <local_path> [sandbox_dest]`. |
+
+Only Hermes-staged files are synced in. Credentials and skills never are, and the agent
+has no tool that pulls arbitrary host files into the sandbox. If `openshell_sync_base`
+isn't writable under the policy, the backend logs one warning and runs without sync.
+
+`sandbox_export` follows links first, then accepts only a regular file under the working
+directory, `/sandbox` or `/tmp`, not on core's credential denylist and not one of Hermes'
+own scratch files (`hermes-snap-*` and friends), up to `openshell_export_max_mb`. Exported
+copies are named `openshell_export_*` and are not synced back in. Messaging platforms can
+also deliver a `MEDIA:/sandbox/...` path directly: core fetches it through the exec channel.
+
+For the CLI, `<target>` is a sandbox name, any unique part of its session key (a session
+id is enough), or `latest`. Only this profile's sandboxes, or the fixed
+`openshell_sandbox`, are accepted.
+
+```bash
+hermes -p <profile> openshell download 20261207_185630 /sandbox/out/report.csv .
+hermes -p <profile> openshell upload latest ./data.parquet /sandbox/in/
 ```
 
 ## Network access requests
@@ -164,18 +198,24 @@ variables across calls.
 | File | Contents |
 |---|---|
 | `sessions.py` | Sandbox lifecycle (naming, ensure, release, list, prune) over the `openshell` CLI. No Hermes imports, so other callers can reuse it. |
-| `__init__.py` | The terminal backend: config, environment, provider |
+| `transfer.py` | Upload, download, tar push and file checks over the `openshell` CLI (no Hermes imports) |
+| `owner.py` | Which profile owns a sandbox |
+| `__init__.py` | The terminal backend: config, environment (including file sync), provider |
 | `cli.py` | `hermes openshell` subcommands |
 | `policy_tool.py` | The `sandbox_request_access` tool |
+| `export_tool.py` | The `sandbox_export` tool |
 | `sandbox_view.py` | Operator view behind the dashboard API (no Hermes or FastAPI imports) |
 | `dashboard/` | Dashboard API manifest and routes |
 | `examples/policy.yaml` | Example sandbox policy |
-| `tests/` | Unit tests for `sandbox_view.py` |
+| `tests/` | Unit tests for `sandbox_view.py`, `transfer.py`, target and owner resolution |
 
 ## Limitations
 
-- File tools run in the sandbox, so paths are sandbox paths. To deliver a sandbox file
-  with `MEDIA:`, run `openshell sandbox download` first.
+- File tools run in the sandbox, so paths are sandbox paths. On the desktop, deliver a
+  sandbox file through `sandbox_export`; a bare `MEDIA:/sandbox/...` line only works on
+  messaging platforms.
+- Every session sandbox of a profile receives all of that profile's attachments, as with
+  the Docker and SSH backends.
 - Anything the policy blocks (a host, a syscall, a path) fails as an ordinary command
   error.
 - The backend runs in-process, so Hermes refuses it under `plugins.isolation: host`.
