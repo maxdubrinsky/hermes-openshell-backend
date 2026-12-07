@@ -88,11 +88,18 @@ def _openshell_exe() -> str:
 
 
 def _owner() -> str:
+    # The owner label scopes list/prune/rm and is hashed into sandbox names, so a wrong
+    # answer makes two profiles share sandboxes. Hermes moved this helper from tools/ to
+    # terminal_backends/; try both and say so loudly if neither resolves.
     try:
-        from tools.terminal_tool_config import home_profile_name
-        return home_profile_name() or "default"
-    except Exception:
-        return "default"
+        from terminal_backends.config import home_profile_name
+    except ImportError:
+        try:
+            from tools.terminal_tool_config import home_profile_name
+        except ImportError:
+            logger.warning("openshell: cannot resolve the profile name; using owner 'default'")
+            return "default"
+    return home_profile_name() or "default"
 
 
 # One manager per (gateway, owner, prefix): it carries the per-name creation locks.
