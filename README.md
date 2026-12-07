@@ -11,11 +11,25 @@ Requires Hermes >= 0.22.5 and the `openshell` CLI (on `PATH` or at
 `~/.local/bin/openshell`), signed in to a running gateway.
 
 ```bash
-git clone git@github.com:maxdubrinsky/hermes-openshell-backend.git "$HERMES_HOME/plugins/openshell"
-hermes plugins enable openshell
-hermes config set terminal.backend openshell
-hermes config set terminal.openshell_image <image>   # or terminal.openshell_sandbox <name>
+hermes -p <profile> plugins install maxdubrinsky/hermes-openshell-backend --enable
+cp ~/.hermes/profiles/<profile>/plugins/openshell/examples/policy.yaml ~/.hermes/openshell/policy.yaml   # then edit
+hermes -p <profile> config set terminal.backend openshell
+hermes -p <profile> config set terminal.openshell_image <image>   # or terminal.openshell_sandbox <name>
+hermes -p <profile> config set terminal.openshell_policy ~/.hermes/openshell/policy.yaml
+hermes -p <profile> config set terminal.openshell_workdir /sandbox
 ```
+
+`config set` warns that the `openshell_*` keys are not recognized. That is expected for
+plugin keys; the plugin reads them. Update later with
+`hermes -p <profile> plugins update openshell`.
+
+Always pass `-p`. The NousResearch/hermes-nvidia whole-profile sandbox plugin is also
+named `openshell`, and installing one over the other in the same profile replaces it.
+The two can't run in the same profile.
+
+Each profile's sandboxes are labeled with that profile as owner, and the profile is part
+of every sandbox name, so several profiles can use the backend on one gateway without
+sharing sandboxes. `hermes openshell list/prune/rm` only touch the current profile's.
 
 ## Modes
 
@@ -41,7 +55,7 @@ terminal:
   backend: openshell
   openshell_image: registry.example.com/my-dev-image:latest
   openshell_policy: ~/.hermes/openshell/policy.yaml  # OpenShell CLI policy (snake_case schema)
-  openshell_workdir: /workspace   # exec --workdir and default cwd (default /sandbox)
+  openshell_workdir: /sandbox     # exec --workdir and default cwd (default /sandbox)
   openshell_prefix: hx            # sandbox name prefix
   openshell_gateway: ""           # gateway name, if not the CLI default
   openshell_idle: keep            # on idle/session cleanup: keep | stop
@@ -58,6 +72,9 @@ terminal:
 
 The policy file uses the CLI schema (`filesystem_policy`, `network_policies`), not the
 camelCase SDK schema. The CLI rejects the SDK form with `unknown field 'filesystem'`.
+`examples/policy.yaml` is a starting point: read-only PyPI and GitHub, writable `/tmp`
+and `/sandbox`. Network rules match exact binary paths, so check that every `binaries:`
+path exists in your image. A wrong path fails as a denied request, not as a policy error.
 
 `OPENSHELL_SANDBOX`, `OPENSHELL_GATEWAY` and `OPENSHELL_IMAGE` override config. The
 `image` argument Hermes passes to backends is ignored. Only `openshell_image` selects
@@ -152,6 +169,7 @@ variables across calls.
 | `policy_tool.py` | The `sandbox_request_access` tool |
 | `sandbox_view.py` | Operator view behind the dashboard API (no Hermes or FastAPI imports) |
 | `dashboard/` | Dashboard API manifest and routes |
+| `examples/policy.yaml` | Example sandbox policy |
 | `tests/` | Unit tests for `sandbox_view.py` |
 
 ## Limitations

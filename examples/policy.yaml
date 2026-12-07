@@ -1,0 +1,128 @@
+# Example OpenShell policy for per-session sandboxes (CLI schema, snake_case).
+#
+# Point terminal.openshell_policy at a copy of this file.
+#
+# The binary paths below match a Debian-based image with Python 3.13 in
+# /usr/local/bin and git in /usr/bin. Network rules only apply to the exact
+# binaries listed, so a path that does not exist in your image means the rule
+# never matches and the request is denied. Check your image first:
+#
+#   openshell sandbox exec -n <sandbox> --no-tty -- bash -lc \
+#     'readlink -f $(command -v python3 git curl uv pip3)'
+#
+# Every request is checked at L7 against the endpoint's access level or rules.
+# Writable paths are /tmp and /sandbox (the volume that survives a stop), so use
+# terminal.openshell_workdir: /sandbox with this policy. Not allowed: git push,
+# package publishing, and any host not named below.
+
+version: 1
+
+filesystem_policy:
+  include_workdir: true
+  read_only:
+    - /bin
+    - /usr
+    - /lib
+    - /lib64
+    - /proc
+    - /etc
+    - /dev/urandom
+    - /var/log
+  read_write:
+    - /tmp
+    - /dev/null
+    - /sandbox
+
+landlock:
+  compatibility: best_effort
+
+network_policies:
+  # --- package installs -----------------------------------------------------
+  python-pypi:
+    name: python-pypi
+    endpoints:
+      - host: pypi.org
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+      - host: files.pythonhosted.org
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+    binaries:
+      - path: /usr/local/bin/python3.13
+      - path: /usr/local/bin/python3
+      - path: /usr/local/bin/pip3
+      - path: /usr/local/bin/pip3.13
+      - path: /usr/local/bin/uv
+
+  # pip can install straight from a repo, which goes through the same forge hosts
+  python-github:
+    name: python-github
+    endpoints:
+      - host: github.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+      - host: codeload.github.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+      - host: raw.githubusercontent.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+      - host: objects.githubusercontent.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+    binaries:
+      - path: /usr/local/bin/python3.13
+      - path: /usr/local/bin/python3
+      - path: /usr/local/bin/pip3
+
+  # --- source checkouts -----------------------------------------------------
+  # git clone needs GET /info/refs and POST /git-upload-pack. Push
+  # (/git-receive-pack) is deliberately not listed, so a checkout can be read
+  # and never written back even if a credential ever lands in the sandbox.
+  git-github:
+    name: git-github
+    endpoints:
+      - host: github.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow:
+              method: GET
+              path: "/**"
+          - allow:
+              method: POST
+              path: "/**/git-upload-pack"
+    binaries:
+      - path: /usr/bin/git
+      - path: /usr/lib/git-core/git-remote-https
+      - path: /usr/lib/git-core/git-remote-http
+
+  # --- manual fetches -------------------------------------------------------
+  curl-read:
+    name: curl-read
+    endpoints:
+      - host: raw.githubusercontent.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+      - host: github.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+    binaries:
+      - path: /usr/bin/curl
