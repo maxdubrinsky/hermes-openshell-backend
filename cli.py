@@ -154,6 +154,8 @@ def _requests_cmd(cmd: str, args, cfg: dict, manager) -> int:
             for row in rows:
                 print(f"{row['name']:<18} {runner.autopilot.mode(row['name'])}")
             print(f"(default for new sandboxes: {runner.autopilot.default_mode})")
+            from .autopilot import describe_judge, settings_from
+            print(f"judge: {describe_judge(settings_from(cfg))}")
             return 0
         if args.mode:
             runner.autopilot.set_mode(name, args.mode)

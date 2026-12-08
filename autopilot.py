@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import judge
+from . import systemone as s1
 from .grants import Advisor
 from .sandbox_view import Fleet, session_id_from_key
 from .toolreq import MANAGER_BINARIES, REGISTRY_HOSTS, ToolRequests
@@ -45,6 +46,54 @@ def aux_llm(messages: list[dict]) -> str:
                                          "request (content filter); treat it as suspicious."})
         raise RuntimeError(f"empty reply (finish_reason={finish})")
     return text
+
+
+def secret(name: str, home: Path | None = None) -> str:
+    """A credential by env-var name: the profile's secret scope, its ``.env``, the process."""
+    if not name:
+        return ""
+    try:
+        from agent.secret_scope import get_secret
+        value = get_secret(name)
+        if value:
+            return value
+    except Exception:  # no scope in a background thread under multiplexing
+        pass
+    if home is not None:
+        try:
+            from agent.secret_scope import load_env_file
+            value = load_env_file(Path(home) / ".env").get(name)
+            if value:
+                return value
+        except Exception:
+            pass
+    return os.environ.get(name, "")
+
+
+def systemone_client(s: dict[str, Any], home: Path | None = None) -> s1.Client:
+    """The System One client for ``settings_from`` output; raises when nothing is usable."""
+    url, model, key_names = s1.resolve(s["judge_model"], s["judge_url"])
+    if not model:
+        raise s1.SystemOneError("terminal.openshell_judge_model is not set")
+    names = [s["judge_key_env"]] if s["judge_key_env"] else list(key_names)
+    if url:
+        # The key Hermes itself stores for this endpoint (a custom provider on the same URL).
+        try:
+            from hermes_cli.config_secret_refs import endpoint_api_key_env
+            names.append(endpoint_api_key_env(url.rstrip("/").removesuffix("/systemone")))
+        except Exception:
+            pass
+    api_key = next((v for v in (secret(n, home) for n in names) if v), "")
+    return s1.Client(url, model, api_key, timeout=s["judge_timeout"])
+
+
+def describe_judge(s: dict[str, Any]) -> str:
+    """One line naming the configured judge, for the CLI and the API's /health."""
+    if s["judge"] != "systemone":
+        return f"llm (Hermes auxiliary task {JUDGE_TASK})"
+    url, model, _ = s1.resolve(s["judge_model"], s["judge_url"])
+    return (f"systemone {model or '(no model set)'} at {url or '(no url)'} "
+            f"(approve at {s['approve_at']:.2f}, reject at {s['reject_at']:.2f})")
 
 
 def session_context(home: Path, key: str) -> dict[str, str]:
@@ -92,7 +141,9 @@ class Runner:
 
     def __init__(self, fleet: Fleet, autopilot: judge.Autopilot, tools: ToolRequests, *,
                  home: Path, exe: str, gateway: str = "",
-                 llm: Callable[[list[dict]], str] | None = None, can_reject: bool = True):
+                 llm: Callable[[list[dict]], str] | None = None, can_reject: bool = True,
+                 systemone: Callable[[Any, dict], dict] | None = None,
+                 thresholds: dict[str, float] | None = None):
         self.fleet = fleet
         self.autopilot = autopilot
         self.tools = tools
@@ -101,6 +152,8 @@ class Runner:
         self.gateway = gateway
         self.llm = llm or aux_llm
         self.can_reject = can_reject
+        self.systemone = systemone
+        self.thresholds = thresholds or {}
 
     # ── effects ───────────────────────────────────────────────────────────────────────
 
@@ -133,7 +186,8 @@ class Runner:
         hosts = [e.get("host") for e in item.get("endpoints") or []] or item.get("hosts")
         denials, context = self._evidence(sandbox, key, hosts)
         verdict = judge.evaluate(item, self.llm, denials=denials, context=context,
-                                 can_reject=self.can_reject)
+                                 can_reject=self.can_reject, systemone=self.systemone,
+                                 thresholds=self.thresholds)
         verdict["kind"] = item.get("kind")
         return verdict
 
@@ -262,9 +316,20 @@ def build_runner(*, home: Path, exe: str, gateway: str, owner: str, cfg: dict,
                            state=SessionState(state_dir / "sessions.json"),
                            audit_path=state_dir / "decisions.jsonl")
     s = settings_from(cfg)
+    systemone = thresholds = None
+    if s["judge"] == "systemone" and llm is None:
+        thresholds = {"approve_at": s["approve_at"], "reject_at": s["reject_at"]}
+        try:
+            systemone = systemone_client(s, Path(home))
+        except Exception as exc:
+            # Misconfigured: every request escalates with this reason instead of silently
+            # falling back to a different judge.
+            def systemone(state, questions, _exc=exc):  # noqa: E306
+                raise _exc
     return Runner(fleet, judge.Autopilot(state_dir, default_mode=s["default_mode"]),
                   ToolRequests(state_dir), home=Path(home), exe=exe, gateway=gateway,
-                  llm=llm, can_reject=s["can_reject"])
+                  llm=llm, can_reject=s["can_reject"], systemone=systemone,
+                  thresholds=thresholds)
 
 
 def env_flag(raw: Any, default: bool) -> bool:
@@ -273,11 +338,45 @@ def env_flag(raw: Any, default: bool) -> bool:
     return str(raw).strip().lower() not in ("0", "false", "no", "off")
 
 
+def _setting(cfg: dict, key: str, default: Any = "") -> Any:
+    env = os.getenv(key.upper())
+    if env not in (None, ""):
+        return env
+    value = cfg.get(key)
+    return default if value in (None, "") else value
+
+
+def _probability(raw: Any, default: float) -> float:
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return value if 0.5 <= value <= 1.0 else default
+
+
 def settings_from(cfg: dict) -> dict[str, Any]:
-    """Autopilot settings from ``terminal.openshell_*`` (env ``OPENSHELL_*`` wins)."""
-    mode = (os.getenv("OPENSHELL_AUTOPILOT") or str(cfg.get("openshell_autopilot") or "off"))
-    mode = mode.strip().lower()
-    reject = os.getenv("OPENSHELL_AUTOPILOT_REJECT")
+    """Autopilot settings from ``terminal.openshell_*`` (env ``OPENSHELL_*`` wins).
+
+    ``openshell_judge``: ``llm`` (Hermes' auxiliary chat model, task ``openshell_judge``) or
+    ``systemone`` (a ``/v1/systemone`` decision model: ``openshell_judge_model``, optional
+    ``openshell_judge_url`` / ``openshell_judge_key_env``, thresholds
+    ``openshell_judge_approve_at`` / ``openshell_judge_reject_at``).
+    """
+    mode = str(_setting(cfg, "openshell_autopilot", "off")).strip().lower()
+    model = str(_setting(cfg, "openshell_judge_model")).strip()
+    kind = str(_setting(cfg, "openshell_judge", "systemone" if model else "llm")).strip().lower()
+    try:
+        timeout = float(_setting(cfg, "openshell_judge_timeout", 30))
+    except (TypeError, ValueError):
+        timeout = 30.0
     return {"default_mode": mode if mode in judge.MODES else "off",
-            "can_reject": env_flag(reject if reject else cfg.get("openshell_autopilot_reject"),
-                                   True)}
+            "can_reject": env_flag(_setting(cfg, "openshell_autopilot_reject"), True),
+            "judge": "systemone" if kind in ("systemone", "system_one", "decision") else "llm",
+            "judge_model": model,
+            "judge_url": str(_setting(cfg, "openshell_judge_url")).strip(),
+            "judge_key_env": str(_setting(cfg, "openshell_judge_key_env")).strip(),
+            "judge_timeout": timeout,
+            "approve_at": _probability(_setting(cfg, "openshell_judge_approve_at"),
+                                       s1.DEFAULT_APPROVE_AT),
+            "reject_at": _probability(_setting(cfg, "openshell_judge_reject_at"),
+                                      s1.DEFAULT_REJECT_AT)}

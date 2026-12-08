@@ -181,6 +181,7 @@ async def health() -> dict:
     return {"ok": bool(_exe()), "exe": _exe(), "gateway": _setting("gateway", cfg) or "(active)",
             "owner": _owner(), "backend": cfg.get("backend"),
             "autopilot": {"default_mode": _auto.settings_from(cfg)["default_mode"],
+                          "judge": _auto.describe_judge(_auto.settings_from(cfg)),
                           "sweeper": getattr(sweeper, "last", None)}}
 
 

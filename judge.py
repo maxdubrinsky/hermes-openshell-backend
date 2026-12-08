@@ -20,8 +20,9 @@ Order of authority, strictest first:
 3. **The mode** of the sandbox: ``off`` (no judging), ``advise`` (verdict shown, human
    clicks), ``auto`` (verdict applied; escalations still go to the human).
 
-No Hermes imports: the model is a callable passed in (``autopilot.py`` wires Hermes'
-auxiliary client).
+No Hermes imports: the model is a callable passed in. ``autopilot.py`` wires either Hermes'
+auxiliary chat client or a ``/v1/systemone`` decision model (``systemone.py``), which answers
+atomic yes/no questions that are combined into a verdict with thresholds.
 """
 from __future__ import annotations
 
@@ -47,6 +48,56 @@ MAX_SCRIPT_AUTO_BYTES = 32 * 1024
 VERDICT_TTL_SECONDS = 14 * 86400
 MODEL_RETRY_SECONDS = 300
 
+# Popular names a typo-squat imitates. A requested package one or two edits away from one of
+# these (or from a name in the user's message) is never auto-approved.
+POPULAR_PACKAGES = {
+    "pip": """requests urllib3 numpy pandas scipy matplotlib pyyaml packaging setuptools wheel
+        six certifi idna charset-normalizer python-dateutil pytz attrs jinja2 markupsafe click
+        pydantic fastapi flask django boto3 botocore cryptography pyopenssl jsonschema pytest
+        tqdm rich typer httpx aiohttp beautifulsoup4 lxml pillow sqlalchemy psycopg2 redis
+        protobuf grpcio tensorflow torch transformers scikit-learn openai anthropic toml tomli
+        colorama docker paramiko pyjwt websockets uvicorn gunicorn black ruff mypy""".split(),
+    "npm": """react react-dom lodash express axios chalk commander debug moment typescript
+        webpack vite eslint prettier jest mocha yargs uuid dotenv cross-env rimraf glob semver
+        minimist async request bluebird underscore jquery vue next node-fetch ws socket.io
+        body-parser cors mongoose redis pg mysql2 zod esbuild rollup babel-core tslib
+        inquirer ora execa fs-extra""".split(),
+}
+_WORD_RE = re.compile(r"[a-z0-9][a-z0-9._-]{3,}")
+
+
+def _edits(a: str, b: str, limit: int = 2) -> int:
+    """Damerau-Levenshtein distance (adjacent swaps count once), capped at *limit* + 1."""
+    if abs(len(a) - len(b)) > limit:
+        return limit + 1
+    prev2: list[int] = []
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i] + [0] * len(b)
+        for j, cb in enumerate(b, 1):
+            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb))
+            if i > 1 and j > 1 and ca == b[j - 2] and a[i - 2] == cb:
+                cur[j] = min(cur[j], prev2[j - 2] + 1)
+        prev2, prev = prev, cur
+    return prev[-1]
+
+
+def typosquat_of(name: str, manager: str, context: dict | None = None) -> str:
+    """The popular or user-named package *name* imitates, or ``""``."""
+    n = (name or "").strip().lower()
+    if len(n) < 4:
+        return ""
+    known = set(POPULAR_PACKAGES.get((manager or "").lower(), ()))
+    text = " ".join(str(v) for v in (context or {}).values() if isinstance(v, str)).lower()
+    named = set(_WORD_RE.findall(text))
+    if n in known or n in named:
+        return ""
+    for candidate in sorted(known | named):
+        if len(candidate) >= 4 and _edits(n, candidate) <= (1 if len(n) < 6 else 2):
+            return candidate
+    return ""
+
+
 _IP_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$|:")
 _JSON_RE = re.compile(r"\{.*\}", re.S)
 
@@ -70,8 +121,11 @@ def _host_problem(host: str) -> str:
     return ""
 
 
-def gate(item: dict) -> dict[str, Any]:
-    """``{"may_approve": bool, "notes": [why a model may not approve]}``. Never approves."""
+def gate(item: dict, context: dict | None = None) -> dict[str, Any]:
+    """``{"may_approve": bool, "notes": [why a model may not approve]}``. Never approves.
+
+    *context* (session title, latest user message) only feeds the typo-squat check.
+    """
     notes: list[str] = []
     kind = item.get("kind")
     if kind == "network":
@@ -100,6 +154,10 @@ def gate(item: dict) -> dict[str, Any]:
         for host in item.get("hosts") or []:
             if _host_problem(host):
                 notes.append(_host_problem(host))
+        squat = typosquat_of(str(item.get("name") or ""), str(item.get("manager") or ""), context)
+        if squat:
+            notes.append(f"package name {item.get('name')!r} looks like a misspelling of "
+                         f"{squat!r}")
     elif kind == "script":
         if int(item.get("size") or 0) > MAX_SCRIPT_AUTO_BYTES:
             notes.append(f"script is {item.get('size')} bytes (limit {MAX_SCRIPT_AUTO_BYTES})")
@@ -226,13 +284,30 @@ def combine(gate_result: dict, verdict: dict, *, can_reject: bool = True) -> dic
     return out
 
 
-def evaluate(item: dict, llm: LLM, *, denials: list[str] | None = None,
-             context: dict | None = None, can_reject: bool = True) -> dict[str, Any]:
-    """Gate, ask the model, combine. Model failures escalate; they never approve."""
-    g = gate(item)
+SystemOneCall = Callable[[Any, dict], dict]
+
+
+def evaluate(item: dict, llm: LLM | None = None, *, denials: list[str] | None = None,
+             context: dict | None = None, can_reject: bool = True,
+             systemone: SystemOneCall | None = None,
+             thresholds: dict[str, float] | None = None) -> dict[str, Any]:
+    """Gate, ask the model, combine. Model failures escalate; they never approve.
+
+    With *systemone* (a ``(state, questions) -> reply`` callable) the judge is a System One
+    decision model (see ``systemone.py``); otherwise *llm* is a chat model.
+    """
+    from . import systemone as s1
+    g = gate(item, context)
     try:
-        reply = llm(build_messages(item, gate_result=g, denials=denials, context=context))
-        verdict = parse_verdict(reply)
+        if systemone is not None:
+            reply = systemone(s1.build_state(item, denials=denials, context=context),
+                              s1.build_questions(item))
+            verdict = s1.verdict_from(reply, **(thresholds or {}))
+        else:
+            if llm is None:
+                raise RuntimeError("no decision model configured")
+            reply = llm(build_messages(item, gate_result=g, denials=denials, context=context))
+            verdict = parse_verdict(reply)
     except Exception as exc:  # network, auth, timeout: fail closed to a human
         verdict = {"decision": "escalate", "risk": "high", "model_error": True,
                    "reason": f"Decision model unavailable ({type(exc).__name__}: "

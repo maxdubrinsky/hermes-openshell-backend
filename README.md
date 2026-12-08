@@ -70,6 +70,7 @@ terminal:
   openshell_export_max_mb: 50     # size cap for sandbox_export
   openshell_autopilot: "off"      # default decision-model mode per sandbox: off | advise | auto
   openshell_autopilot_reject: true  # false: the model may only approve or escalate
+  openshell_judge_model: ""       # set to judge with a /v1/systemone decision model (see Autopilot)
   container_cpu: 4                # --cpu
   container_memory: 16384         # --memory, in MB
   container_persistent: true      # false deletes the session's sandbox on cleanup
@@ -201,15 +202,56 @@ The decision runs in three steps:
 1. A deterministic gate (`judge.py`) decides what a model may never approve: prover
    findings, L4 rules, methods other than GET/HEAD/OPTIONS, ports other than 80/443,
    IP literals, wildcard, single-label or internal-looking hosts, apt packages, scripts
-   over 32 KiB. The gate never approves anything itself.
+   over 32 KiB, and package names one or two edits from a popular package or from a name
+   in the user's message (typo-squats). The gate never approves anything itself.
 2. The model gets the structured request, the sandbox's recent denials and the user's
    latest message. The agent's own text is marked as the requester's claim. It answers
    approve, reject or escalate, with a reason the agent sees.
 3. In `auto` the verdict is applied; an approval the gate blocks becomes an escalation.
    In `advise` the verdict is only shown. A model error or unparsable reply escalates.
 
-The model is Hermes' auxiliary client, task `openshell_judge`. Pick it with
-`hermes config set auxiliary.openshell_judge.provider <p>` and `...model <m>`.
+### Choosing the judge
+
+**A System One decision model** (`POST /v1/systemone`: TypeSafe Jev, NVIDIA Nemotron
+Decide, or any LiteLLM / vLLM deployment of that API). It returns probabilities instead of
+text, in well under a second, and never refuses to judge. Set the model:
+
+```bash
+hermes config set terminal.openshell_judge_model nemotron-decide   # or jev-latest
+```
+
+| `openshell_judge_model` | Endpoint | Key, first one set |
+|---|---|---|
+| `jev-latest`, `jev-preview`, `jev-1.14.0` | `https://api.typesafe.ai/v1/systemone` | `TYPESAFE_API_KEY` |
+| `nemotron-decide` | `https://inference-api.nvidia.com/v1/systemone`, model `nvidia/nvidia/nemotron-decide` | `INFERENCE_NVIDIA_API_KEY`, `NVIDIA_INFERENCE_API_KEY`, then the key Hermes stores for that endpoint |
+| `nemotron-deciffusion` | same, model `nvidia/nemotron-deciffusion/nemotron-deciffusion-8b` | same |
+| anything else | `openshell_judge_url` (required) | `openshell_judge_key_env`, then the key Hermes stores for that endpoint |
+
+`openshell_judge_url` (base URL or the full `/systemone` URL) and `openshell_judge_key_env`
+(an env-var name, read from the profile's `.env` or secret source) override the table.
+Keys are never written to config.
+
+The judge asks one request's worth of yes/no (`noul`) questions in a single call: is it
+needed for the user's task, could it send data out, is the host a known service, is it
+broader than needed, is the package legitimate, does the script touch secrets or the
+network. The plugin combines the answers:
+
+- **reject** when any danger signal reaches `openshell_judge_reject_at` (default 0.9)
+- **approve** when "needed" reaches `openshell_judge_approve_at` (default 0.85), every
+  danger signal is at most 1 minus that, and "broader than needed" is under 0.5
+- **escalate** otherwise
+
+The probabilities are kept with the verdict and shown in its reason. Jev is more cautious
+than Nemotron Decide (it escalates broad `/**` drafts on package indexes that Decide
+approves); tune the thresholds per model.
+
+**A chat model** (the default when `openshell_judge_model` is unset):
+Hermes' auxiliary client, task `openshell_judge`. Pick it with
+`hermes config set auxiliary.openshell_judge.provider <p>` and `...model <m>`. It writes its
+own reason. Claude-family judges can return an empty `content_filter` reply on exfil-shaped
+requests; that escalates as suspicious. Force it with `openshell_judge: llm`.
+
+`hermes openshell autopilot` prints the active judge; so does `GET /health`.
 
 Agent requests are judged inline by the tool. Drafts and leftover requests are judged by
 a background sweep in the desktop backend, or headless with
@@ -264,6 +306,7 @@ variables across calls.
 | `tool_request_tool.py` | The `sandbox_request_tool` tool |
 | `toolreq.py` | Tool requests, the script library and the image backlog (no Hermes imports) |
 | `judge.py` | Autopilot gate, prompt, verdict parsing, per-sandbox mode and ledger (no Hermes imports) |
+| `systemone.py` | `/v1/systemone` client, questions and thresholds for decision-model judges (no Hermes imports) |
 | `autopilot.py` | Runs the judge with Hermes' auxiliary model and applies verdicts |
 | `grants.py` | Proposing and approving rules through `policy.local` and `openshell rule` |
 | `store.py` | Locked JSON file shared across processes |
@@ -273,7 +316,7 @@ variables across calls.
 | `desktop-plugin/` | The desktop pane, notifications and page |
 | `skills/` | Agent-side instructions for the request tools |
 | `examples/policy.yaml` | Example sandbox policy |
-| `tests/` | Unit tests for `sandbox_view.py`, `transfer.py`, `judge.py`, `toolreq.py`, target and owner resolution |
+| `tests/` | Unit tests for `sandbox_view.py`, `transfer.py`, `judge.py`, `systemone.py`, `toolreq.py`, target and owner resolution |
 
 ## Limitations
 
