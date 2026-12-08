@@ -27,6 +27,16 @@ def _setup(parser) -> None:
                     help="Destination in the sandbox (default: its working directory)")
     up.add_argument("--git-ignore", action="store_true",
                     help="Apply .gitignore rules when uploading from a git work tree")
+    rq = sub.add_parser("requests", help="Pending network and tool requests, with verdicts")
+    rq.add_argument("target", nargs="?", default="", help=target_help + " (default: all)")
+    ap = sub.add_parser("autopilot", help="Show or set a sandbox's decision-model mode")
+    ap.add_argument("target", nargs="?", default="", help=target_help)
+    ap.add_argument("mode", nargs="?", choices=["off", "advise", "auto"])
+    jd = sub.add_parser("judge", help="Run the decision model over pending requests")
+    jd.add_argument("target", nargs="?", default="", help=target_help + " (default: all)")
+    jd.add_argument("--watch", action="store_true",
+                    help="Keep sweeping every --interval seconds (headless autopilot)")
+    jd.add_argument("--interval", type=float, default=15.0)
 
 
 def resolve_target(target: str, rows: list[dict], fixed: str = "") -> str:
@@ -115,8 +125,100 @@ def _handle(args) -> int:
             return 1
         return 0
 
+    if cmd in ("requests", "autopilot", "judge"):
+        return _requests_cmd(cmd, args, cfg, manager)
+
     print(f"unknown subcommand {cmd!r}")
     return 2
+
+
+def _requests_cmd(cmd: str, args, cfg: dict, manager) -> int:
+    from hermes_constants import get_hermes_home
+
+    from . import _openshell_exe, _setting
+    from .autopilot import build_runner, network_item
+
+    runner = build_runner(home=get_hermes_home(), exe=_openshell_exe(), gateway=manager.cli.gateway,
+                          owner=manager.owner, cfg=cfg)
+    rows = runner.fleet.sandboxes(fresh=True).get("sandboxes") or []
+    name = ""
+    if args.target:
+        try:
+            name = resolve_target(args.target, rows, _setting("sandbox", cfg))
+        except ValueError as exc:
+            print(exc)
+            return 1
+
+    if cmd == "autopilot":
+        if not name:
+            for row in rows:
+                print(f"{row['name']:<18} {runner.autopilot.mode(row['name'])}")
+            print(f"(default for new sandboxes: {runner.autopilot.default_mode})")
+            from .autopilot import describe_judge, settings_from
+            print(f"judge: {describe_judge(settings_from(cfg))}")
+            return 0
+        if args.mode:
+            runner.autopilot.set_mode(name, args.mode)
+        print(f"{name}: {runner.autopilot.mode(name)}")
+        return 0
+
+    if cmd == "judge":
+        while True:
+            for row in rows:
+                if name and row["name"] != name:
+                    continue
+                if row.get("phase") != "Ready":
+                    continue
+                pending = runner.fleet.rules(row["name"], "pending").get("chunks") or []
+                for chunk in pending:
+                    v = runner.run_one(row, network_item(row["name"], chunk), force=True,
+                                       mode=None if runner.autopilot.mode(row["name"]) != "off"
+                                       else "advise")
+                    if v:
+                        print(f"{row['name']} {chunk['chunk_id'][:8]} {chunk.get('rule')}: "
+                              f"{v.get('decision')}{' (applied)' if v.get('applied') else ''} "
+                              f"- {v.get('reason')}")
+                for record in runner.tools.for_sandbox(row["name"], status="pending"):
+                    v = runner.run_one(row, dict(record), force=True,
+                                       mode=None if runner.autopilot.mode(row["name"]) != "off"
+                                       else "advise")
+                    if v:
+                        print(f"{row['name']} {record['id']} {record['kind']} {record['name']}: "
+                              f"{v.get('decision')}{' (applied)' if v.get('applied') else ''} "
+                              f"- {v.get('reason')}")
+            if not args.watch:
+                return 0
+            time.sleep(max(5.0, args.interval))
+            rows = runner.fleet.sandboxes(fresh=True).get("sandboxes") or []
+
+    # requests
+    shown = 0
+    for row in rows:
+        if (name and row["name"] != name) or row.get("phase") != "Ready":
+            continue
+        verdicts = runner.autopilot.verdicts_for(row["name"])
+        chunks = runner.fleet.rules(row["name"], "pending").get("chunks") or []
+        tools = runner.tools.for_sandbox(row["name"], status="pending")
+        if not chunks and not tools:
+            continue
+        print(f"{row['name']}  autopilot={runner.autopilot.mode(row['name'])}  key={row.get('key')}")
+        for c in chunks:
+            v = verdicts.get(c["chunk_id"]) or {}
+            eps = ", ".join(f"{e['host']}:{e['port']}" + (" " + " ".join(
+                f"{a['method']} {a['path']}" for a in e["allows"]) if e.get("allows") else " [L4]")
+                for e in c.get("endpoints") or [])
+            print(f"  net  {c['chunk_id']}  {eps}  ({', '.join(c.get('binaries') or [])})"
+                  + (f"\n       verdict: {v.get('decision')} - {v.get('reason')}" if v.get("decision") else ""))
+            shown += 1
+        for r in tools:
+            v = verdicts.get(r["id"]) or {}
+            print(f"  {r['kind']:<5}{r['id']}  {r['name']}  "
+                  f"{r.get('manager') or r.get('interpreter') or ''}"
+                  + (f"\n       verdict: {v.get('decision')} - {v.get('reason')}" if v.get("decision") else ""))
+            shown += 1
+    if not shown:
+        print("No pending requests.")
+    return 0
 
 
 def register_cli(ctx) -> None:
@@ -125,5 +227,6 @@ def register_cli(ctx) -> None:
         help="Manage this profile's per-session OpenShell sandboxes",
         setup_fn=_setup,
         handler_fn=_handle,
-        description="List, prune (TTL), delete, or copy files to and from the sandboxes the openshell backend created.",
+        description="List, prune (TTL), delete, or copy files to and from the sandboxes the openshell backend "
+                    "created; review their pending requests and run the decision model.",
     )

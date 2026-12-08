@@ -68,6 +68,9 @@ terminal:
   openshell_sync: true            # mirror attachments and caches into the sandbox
   openshell_sync_base: /sandbox/.hermes  # where they land (must be writable)
   openshell_export_max_mb: 50     # size cap for sandbox_export
+  openshell_autopilot: "off"      # default decision-model mode per sandbox: off | advise | auto
+  openshell_autopilot_reject: true  # false: the model may only approve or escalate
+  openshell_judge_model: ""       # set to judge with a /v1/systemone decision model (see Autopilot)
   container_cpu: 4                # --cpu
   container_memory: 16384         # --memory, in MB
   container_persistent: true      # false deletes the session's sandbox on cleanup
@@ -152,39 +155,136 @@ The agent can then reach `http://policy.local` without a network rule:
 | `POST /v1/proposals` | Submits an add-rule proposal, returns chunk ids |
 | `GET /v1/proposals/{id}`, `.../wait?timeout=300` | Proposal status; `/wait` blocks until decided |
 
-The plugin also registers a tool, `sandbox_request_access` (toolset `sandbox_network`).
-The agent passes host, binary, method, path and intent. The tool submits the proposal
-and shows the operator the rule and the prover's verdict as a chat prompt. Only an
-explicit yes runs `openshell rule approve`, and the tool then waits for
-`policy_reloaded`. The agent can't approve its own request. In a session with nobody
-to answer, the proposal stays pending.
+The plugin registers `sandbox_request_access` (toolset `sandbox_network`). The agent
+passes host, binary, method, path and intent. The tool submits an L7 proposal, then:
 
-OpenShell also drafts proposals on its own from blocked connections. Those drafts are L4
-(binary to host:port, with no method or path), so approving one opens more than an
-agent's L7 proposal does. Narrow it by hand if it's broader than the task needs:
+1. If the sandbox's autopilot is on, the decision model judges it (see below).
+2. Otherwise, or when the model escalates, the operator gets a site card in the chat:
+   Allow, or Deny with a reason for the agent. The same Allow / Deny buttons are on the
+   native notification. The card shows the prover verdict and any autopilot advice.
 
-```bash
-openshell rule get <sandbox> --status pending
-openshell rule approve <sandbox> --chunk-id <id>
-openshell rule reject <sandbox> --chunk-id <id> --reason "..."
-```
+Only an Allow (or an autopilot approval) runs `openshell rule approve`; the tool then
+waits for `policy_reloaded`. The agent can't approve its own request. In a session with
+nobody to answer, the proposal stays pending in the sandbox's request list.
 
-The agent works better with a skill that explains this flow: check `/v1/denials`, ask
-for one method on the narrowest path, and narrow once if rejected. No skill is included
-here.
+OpenShell also drafts proposals on its own from blocked connections (L4, or L7
+`access=read-only` on newer gateways). They have no chat card; the desktop sidebar and
+its notifications cover them.
+
+The plugin registers a skill, `openshell:sandbox-requests`
+(`skills/sandbox-requests/SKILL.md`), that tells the agent how to use both request tools.
 
 If the policy makes `/` read-only, OpenShell can't install its built-in agent guide (the
 supervisor logs `Read-only file system`) unless the image already has
 `/etc/openshell/skills`.
 
+## Tool requests
+
+`sandbox_request_tool` (toolset `sandbox_tools`) has two kinds:
+
+| Kind | Approval does |
+|---|---|
+| `package` (`pip`, `uv`, `npm`) | Grants that sandbox GET/HEAD on the registry for the package manager's own binaries, so the agent installs the package under its home. Also adds it to the image backlog. |
+| `package` (`apt`, `other`) | Adds it to the image backlog only. |
+| `script` | Copies the reviewed bytes (sha256-pinned) into `<home>/openshell/tools/<name>/`. Every sandbox of the profile gets the library under `<sync_base>/tools/`, with an `INDEX.md`. Edits in a sandbox never change the library copy. |
+
+Requests go through the same autopilot, chat card and sidebar as network rules. The
+library sync rides the attachment sync, so it needs `openshell_sync: true`.
+
+## Autopilot
+
+Each sandbox has a mode: `off` (default), `advise` or `auto`. Set it from the sidebar,
+`hermes openshell autopilot <sandbox> <mode>`, or `openshell_autopilot` for the default.
+A mode never changes the policy file or other sandboxes; grants stay revocable.
+
+The decision runs in three steps:
+
+1. A deterministic gate (`judge.py`) decides what a model may never approve: prover
+   findings, L4 rules, methods other than GET/HEAD/OPTIONS, ports other than 80/443,
+   IP literals, wildcard, single-label or internal-looking hosts, apt packages, scripts
+   over 32 KiB, and package names one or two edits from a popular package or from a name
+   in the user's message (typo-squats). The gate never approves anything itself.
+2. The model gets the structured request, the sandbox's recent denials and the user's
+   latest message. The agent's own text is marked as the requester's claim. It answers
+   approve, reject or escalate, with a reason the agent sees.
+3. In `auto` the verdict is applied; an approval the gate blocks becomes an escalation.
+   In `advise` the verdict is only shown. A model error or unparsable reply escalates.
+
+### Choosing the judge
+
+**A System One decision model** (`POST /v1/systemone`: TypeSafe Jev, NVIDIA Nemotron
+Decide, or any LiteLLM / vLLM deployment of that API). It returns probabilities instead of
+text, in well under a second, and never refuses to judge. Set the model:
+
+```bash
+hermes config set terminal.openshell_judge_model nemotron-decide   # or jev-latest
+```
+
+| `openshell_judge_model` | Endpoint | Key, first one set |
+|---|---|---|
+| `jev-latest`, `jev-preview`, `jev-1.14.0` | `https://api.typesafe.ai/v1/systemone` | `TYPESAFE_API_KEY` |
+| `nemotron-decide` | `https://inference-api.nvidia.com/v1/systemone`, model `nvidia/nvidia/nemotron-decide` | `INFERENCE_NVIDIA_API_KEY`, `NVIDIA_INFERENCE_API_KEY`, then the key Hermes stores for that endpoint |
+| `nemotron-deciffusion` | same, model `nvidia/nemotron-deciffusion/nemotron-deciffusion-8b` | same |
+| anything else | `openshell_judge_url` (required) | `openshell_judge_key_env`, then the key Hermes stores for that endpoint |
+
+`openshell_judge_url` (base URL or the full `/systemone` URL) and `openshell_judge_key_env`
+(an env-var name, read from the profile's `.env` or secret source) override the table.
+Keys are never written to config.
+
+The judge asks one request's worth of yes/no (`noul`) questions in a single call: is it
+needed for the user's task, could it send data out, is the host a known service, is it
+broader than needed, is the package legitimate, does the script touch secrets or the
+network. The plugin combines the answers:
+
+- **reject** when any danger signal reaches `openshell_judge_reject_at` (default 0.9)
+- **approve** when "needed" reaches `openshell_judge_approve_at` (default 0.85), every
+  danger signal is at most 1 minus that, and "broader than needed" is under 0.5
+- **escalate** otherwise
+
+The probabilities are kept with the verdict and shown in its reason. Jev is more cautious
+than Nemotron Decide (it escalates broad `/**` drafts on package indexes that Decide
+approves); tune the thresholds per model.
+
+**A chat model** (the default when `openshell_judge_model` is unset):
+Hermes' auxiliary client, task `openshell_judge`. Pick it with
+`hermes config set auxiliary.openshell_judge.provider <p>` and `...model <m>`. It writes its
+own reason. Claude-family judges can return an empty `content_filter` reply on exfil-shaped
+requests; that escalates as suspicious. Force it with `openshell_judge: llm`.
+
+`hermes openshell autopilot` prints the active judge; so does `GET /health`.
+
+Agent requests are judged inline by the tool. Drafts and leftover requests are judged by
+a background sweep in the desktop backend, or headless with
+`hermes openshell judge --watch`. `hermes openshell requests` lists what is pending.
+
+## Desktop
+
+`desktop-plugin/openshell-sandboxes/plugin.js` is the desktop half. It installs on the
+machine that runs the Hermes desktop app (not the station). Copy it to
+`~/.hermes/desktop-plugins/openshell-sandboxes/plugin.js` there; the folder name must stay
+`openshell-sandboxes` so it reaches this plugin's API. It adds:
+
+- a **Sandbox** pane on the right that follows the focused chat: its sandbox's pending
+  requests (Allow / Deny with a reason / Ask autopilot / view a script), decisions you can
+  revoke, recent denials, and the autopilot mode
+- native notifications for requests no chat card covers, with Allow / Deny buttons
+  (signed macOS builds) and a click that opens the chat; an in-app toast when Hermes is
+  focused
+- a status-bar count and a **Sandboxes** page with every sandbox, its policy and logs,
+  the tool library and the image backlog
+
+The pane only works for the profile that launched the desktop backend: Hermes serves a
+user plugin's API from the launch profile.
+
 ## Operator dashboard API
 
 `dashboard/plugin_api.py` mounts at `/api/plugins/openshell-sandboxes/` on the Hermes
-backend while the plugin is enabled. It lists the profile's sandboxes and serves their
-pending and decided rules (with approve/reject), effective policy and revisions, and
-gateway logs. It goes through the existing authenticated Hermes connection, so the
-OpenShell gateway is never exposed. It refuses sandboxes this profile doesn't manage.
-The desktop UI that calls it is not in this repo.
+backend while the plugin is enabled. It goes through the existing authenticated Hermes
+connection, so the OpenShell gateway is never exposed. It refuses sandboxes this profile
+doesn't manage. Routes are listed in the module docstring: sandboxes, rules
+(approve/reject), policy, logs, `/attention`, `/sessions/{id}`, requests, denials,
+autopilot, judge, tool requests and the tool library. A changed `plugin_api.py` loads on
+the next backend restart.
 
 ## How commands run
 
@@ -202,12 +302,21 @@ variables across calls.
 | `owner.py` | Which profile owns a sandbox |
 | `__init__.py` | The terminal backend: config, environment (including file sync), provider |
 | `cli.py` | `hermes openshell` subcommands |
-| `policy_tool.py` | The `sandbox_request_access` tool |
+| `policy_tool.py` | The `sandbox_request_access` tool and the shared card/session plumbing |
+| `tool_request_tool.py` | The `sandbox_request_tool` tool |
+| `toolreq.py` | Tool requests, the script library and the image backlog (no Hermes imports) |
+| `judge.py` | Autopilot gate, prompt, verdict parsing, per-sandbox mode and ledger (no Hermes imports) |
+| `systemone.py` | `/v1/systemone` client, questions and thresholds for decision-model judges (no Hermes imports) |
+| `autopilot.py` | Runs the judge with Hermes' auxiliary model and applies verdicts |
+| `grants.py` | Proposing and approving rules through `policy.local` and `openshell rule` |
+| `store.py` | Locked JSON file shared across processes |
 | `export_tool.py` | The `sandbox_export` tool |
 | `sandbox_view.py` | Operator view behind the dashboard API (no Hermes or FastAPI imports) |
 | `dashboard/` | Dashboard API manifest and routes |
+| `desktop-plugin/` | The desktop pane, notifications and page |
+| `skills/` | Agent-side instructions for the request tools |
 | `examples/policy.yaml` | Example sandbox policy |
-| `tests/` | Unit tests for `sandbox_view.py`, `transfer.py`, target and owner resolution |
+| `tests/` | Unit tests for `sandbox_view.py`, `transfer.py`, `judge.py`, `systemone.py`, `toolreq.py`, target and owner resolution |
 
 ## Limitations
 

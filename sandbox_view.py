@@ -34,11 +34,10 @@ RULE_STATUSES = ("pending", "approved", "rejected")
 LOG_SOURCES = ("all", "sandbox", "gateway")
 MAX_LOG_LINES = 2000
 MAX_REASON = 500
-LIST_TTL_SECONDS = 2.0
+LIST_TTL_SECONDS = 4.0
 
 _HEADER_RE = re.compile(r"version\s+(\d+)")
 _HITS_RE = re.compile(r"^(\d+)\s*(?:\(first seen ([^,]+), last seen ([^)]+)\))?")
-_ENDPOINT_RE = re.compile(r"^(?P<host>[^\s:]+):(?P<port>\d+)(?:\s+\[(?P<layer>[^\]]+)\])?")
 _FIELD_RE = re.compile(r"^(?P<key>[A-Za-z][A-Za-z ]{0,30}):\s*(?P<value>.*)$")
 _LOG_RE = re.compile(
     r"^\[(?P<ts>\d+(?:\.\d+)?)\]\s+\[(?P<source>[^\]]*)\]\s+\[(?P<level>[^\]]*)\]\s+"
@@ -102,15 +101,7 @@ def _finish_chunk(chunk: dict[str, Any]) -> dict[str, Any]:
     chunk["status"] = status or "unknown"
     prover = str(chunk.get("prover", ""))
     chunk["prover"] = prover.removeprefix("prover:").strip()
-    endpoints = []
-    for part in [p.strip() for p in str(chunk.get("endpoints", "")).split(",") if p.strip()]:
-        m = _ENDPOINT_RE.match(part)
-        if m:
-            endpoints.append({"host": m.group("host"), "port": int(m.group("port")),
-                              "layer": m.group("layer") or ""})
-        else:
-            endpoints.append({"host": part, "port": None, "layer": ""})
-    chunk["endpoints"] = endpoints
+    chunk["endpoints"] = parse_endpoints(str(chunk.get("endpoints", "")))
     chunk["binaries"] = [b.strip() for b in str(chunk.get("binaries", "")).split(",") if b.strip()]
     if chunk.get("binary") and chunk["binary"] not in chunk["binaries"]:
         chunk["binaries"].insert(0, chunk["binary"])
@@ -120,7 +111,42 @@ def _finish_chunk(chunk: dict[str, Any]) -> dict[str, Any]:
     chunk["last_seen"] = (hits.group(3) or "").strip() if hits else ""
     conf = str(chunk.get("confidence", "")).strip().rstrip("%")
     chunk["confidence_pct"] = int(conf) if conf.isdigit() else None
+    # Agent proposals (policy.local, our tools) are named agent_*; OpenShell's own drafts
+    # from denied connections are "allow_<host>_<port>" (L4, or L7 access=read-only).
+    rule = str(chunk.get("rule", ""))
+    chunk["source"] = "draft" if rule.startswith("allow_") and not rule.startswith("agent_") \
+        else "agent"
     return chunk
+
+
+_EP_ITEM_RE = re.compile(r"(?P<host>[^\s,\[\]]+):(?P<port>\d+)(?:\s*\[(?P<layer>[^\]]*)\])?")
+_ALLOW_RE = re.compile(r"\b(?:allow|deny)\s+(?P<method>[A-Z*]+)\s+(?P<path>\S+)")
+
+
+def parse_endpoints(text: str) -> list[dict[str, Any]]:
+    """``Endpoints:`` of a chunk: ``host:port [L4]`` or ``host:port [L7 rest, allow GET /p]``.
+
+    Commas also separate the L7 parts inside the brackets, so items are found by pattern,
+    not by splitting. ``allows`` lists the L7 method/path pairs (empty for L4: any request).
+    """
+    endpoints: list[dict[str, Any]] = []
+    for m in _EP_ITEM_RE.finditer(text):
+        layer_text = (m.group("layer") or "").strip()
+        allows = [{"method": a.group("method"), "path": a.group("path").rstrip(",;")}
+                  for a in _ALLOW_RE.finditer(layer_text) if a.group(0).startswith("allow")]
+        access = ""
+        acc = re.search(r"\baccess=([a-z-]+)", layer_text)
+        if acc:
+            access = acc.group(1)
+            if access == "read-only" and not allows:  # OpenShell's preset: safe methods only
+                allows = [{"method": meth, "path": "/**"} for meth in ("GET", "HEAD", "OPTIONS")]
+        endpoints.append({"host": m.group("host"), "port": int(m.group("port")),
+                          "layer": layer_text.split(",", 1)[0].split()[0] if layer_text else "",
+                          "layer_detail": layer_text, "allows": allows, "access": access})
+    if not endpoints and text.strip():
+        endpoints.append({"host": text.strip(), "port": None, "layer": "", "layer_detail": "",
+                          "allows": [], "access": ""})
+    return endpoints
 
 
 def parse_logs(text: str) -> list[dict[str, Any]]:
@@ -169,10 +195,16 @@ def parse_policy_text(text: str) -> dict[str, Any]:
 
 
 def session_id_from_key(key: str | None) -> str:
-    """``session:<id>`` (desktop/gateway sessions) → ``<id>``; anything else → ``""``."""
-    if key and key.startswith("session:"):
-        return key.split(":", 1)[1]
-    return ""
+    """The Hermes session id a container key belongs to, or ``""``.
+
+    Keys look like ``session:<id>``, ``profile:<p>:session:<id>`` (desktop) or
+    ``[profile:<p>:]session:agent:<profile>:local:dm:<id>`` (gateway/CLI). The session id is
+    the last ``:`` segment in every case.
+    """
+    if not key:
+        return ""
+    rest = key.split("session:", 1)[1] if "session:" in key else ""
+    return rest.rsplit(":", 1)[-1] if rest else ""
 
 
 def check_sandbox(name: str) -> str:
@@ -319,7 +351,41 @@ class Fleet:
 
     # writes
 
-    def _decide(self, name: str, chunk_id: str, action: str, reason: str = "") -> dict[str, Any]:
+    def for_session(self, session_id: str) -> dict | None:
+        """The managed sandbox row whose container key belongs to *session_id*."""
+        if not session_id:
+            return None
+        rows = self.sandboxes().get("sandboxes") or []
+        matches = [r for r in rows if r.get("session_id") == session_id
+                   or (r.get("key") or "").endswith(":" + session_id)]
+        if not matches:
+            return None
+        matches.sort(key=lambda r: -(r.get("last_used") or 0))
+        return matches[0]
+
+    def denials(self, name: str, *, since: str = "30m", limit: int = 40) -> list[str]:
+        """Recent DENIED network lines from the sandbox's log, newest first."""
+        self.require(name)
+        try:
+            out = self.cli.run(["logs", name, "-n", "600", "--source", "sandbox", "--color",
+                                "never", "--since", since], timeout=30)
+        except OpenShellError:
+            return []
+        rows = [r for r in parse_logs(out) if r.get("decision") in ("DENIED", "BLOCKED")]
+        lines, seen = [], set()
+        for r in reversed(rows):
+            msg = _ANSI_RE.sub("", r["message"]).strip()
+            key = re.sub(r"\(\d+\)", "", msg)
+            if key in seen:
+                continue
+            seen.add(key)
+            lines.append(msg)
+            if len(lines) >= limit:
+                break
+        return lines
+
+    def _decide(self, name: str, chunk_id: str, action: str, reason: str = "",
+                via: str = "desktop") -> dict[str, Any]:
         self.require(name)
         check_chunk(chunk_id)
         before = {c["chunk_id"]: c for c in parse_rules(self.cli.run(["rule", "get", name],
@@ -341,26 +407,28 @@ class Fleet:
                   "from": chunk["status"], "status": (after.get(chunk_id) or {}).get("status"),
                   "rule": chunk.get("rule", ""), "output": out.strip()[:500]}
         self._audit({**result, "reason": reason[:MAX_REASON] if action == "reject" else "",
-                     "endpoints": chunk.get("endpoints"), "binaries": chunk.get("binaries")})
+                     "endpoints": chunk.get("endpoints"), "binaries": chunk.get("binaries")},
+                    via=via)
         return result
 
-    def approve(self, name: str, chunk_id: str) -> dict[str, Any]:
-        return self._decide(name, chunk_id, "approve")
+    def approve(self, name: str, chunk_id: str, *, via: str = "desktop") -> dict[str, Any]:
+        return self._decide(name, chunk_id, "approve", via=via)
 
-    def reject(self, name: str, chunk_id: str, reason: str = "") -> dict[str, Any]:
-        return self._decide(name, chunk_id, "reject", str(reason or "").strip())
+    def reject(self, name: str, chunk_id: str, reason: str = "", *,
+               via: str = "desktop") -> dict[str, Any]:
+        return self._decide(name, chunk_id, "reject", str(reason or "").strip(), via=via)
 
     def _invalidate(self) -> None:
         with self._cache_lock:
             self._cache = None
 
-    def _audit(self, record: dict[str, Any]) -> None:
+    def _audit(self, record: dict[str, Any], via: str = "desktop") -> None:
         if not self.audit_path:
             return
         try:
             self.audit_path.parent.mkdir(parents=True, exist_ok=True)
             with open(self.audit_path, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps({"at": time.time(), "via": "desktop", **record},
+                fh.write(json.dumps({"at": time.time(), "via": via, **record},
                                     sort_keys=True) + "\n")
         except OSError:
             pass  # the decision already happened; a full disk must not turn it into an error

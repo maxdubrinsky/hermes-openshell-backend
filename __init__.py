@@ -30,6 +30,12 @@ File transfer::
     openshell_sync: true              # mirror attachments/images/pastes/caches into the sandbox
     openshell_sync_base: /sandbox/.hermes
 
+Requests and autopilot (judge.py, autopilot.py)::
+
+    openshell_autopilot: off          # default mode per sandbox: off | advise | auto
+    openshell_autopilot_reject: true  # may the decision model reject (else it escalates)
+    # model: auxiliary.openshell_judge.{provider,model} (Hermes auxiliary config)
+
 ``sandbox_export`` (export_tool.py) copies a sandbox file out for ``MEDIA:`` delivery;
 ``hermes openshell upload/download`` move files for the operator.
 
@@ -45,6 +51,7 @@ import shlex
 import shutil
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 from agent.terminal_env_provider import TerminalEnvironmentProvider
@@ -218,10 +225,17 @@ def _spec(cfg: dict, cc: dict, image: str) -> SandboxSpec:
 
 
 def _sync_files(base: str) -> list[tuple[str, str]]:
-    """``(host_path, sandbox_path)`` for every file in the profile's staging/cache dirs."""
+    """``(host_path, sandbox_path)`` for every file in the profile's staging/cache dirs,
+    plus the profile's reviewed tool library (``toolreq.py``) under ``<base>/tools/``."""
     from terminal_backends.credential_files import iter_cache_files
-    return [(e["host_path"], e["container_path"]) for e in iter_cache_files(container_base=base)
-            if not os.path.basename(e["host_path"]).startswith(_NO_SYNC_PREFIXES)]
+    files = [(e["host_path"], e["container_path"]) for e in iter_cache_files(container_base=base)
+             if not os.path.basename(e["host_path"]).startswith(_NO_SYNC_PREFIXES)]
+    try:
+        from .toolreq import ToolRequests
+        files += ToolRequests(get_hermes_home() / "openshell").sync_entries(base)
+    except Exception as exc:  # the library is optional; attachments must still sync
+        logger.debug("openshell: tool library not synced: %s", exc)
+    return files
 
 
 class OpenShellEnvironment(BaseEnvironment):
@@ -431,3 +445,14 @@ def register(ctx) -> None:
     # Sandbox -> host copies for MEDIA: delivery (see export_tool.py).
     from .export_tool import register_tools as register_export
     register_export(ctx)
+    # Package requests and reusable scripts (see tool_request_tool.py / toolreq.py).
+    from .tool_request_tool import register_tools as register_tool_requests
+    register_tool_requests(ctx)
+    # Agent-side instructions for both request tools ("openshell:sandbox-requests").
+    skill = Path(__file__).resolve().parent / "skills" / "sandbox-requests" / "SKILL.md"
+    if skill.is_file() and hasattr(ctx, "register_skill"):
+        try:
+            ctx.register_skill("sandbox-requests", skill,
+                               description="Use when a sandboxed command is denied or a tool is missing.")
+        except Exception as exc:  # an older Hermes or a name clash must not break the backend
+            logger.warning("openshell: could not register the sandbox-requests skill: %s", exc)
