@@ -184,3 +184,18 @@ def test_reject_keeps_reason(tmp_path):
     out = tr.decide(rec["id"], "reject", actor="operator", reason="no scanners")
     assert out["status"] == "rejected" and out["reason"] == "no scanners"
     assert tr.image_backlog() == []
+
+
+def test_identical_pending_request_is_not_queued_twice(tmp_path):
+    tr = toolreq.ToolRequests(tmp_path)
+    kw = dict(sandbox="sb", session_key="k", name="lts", description="d", content="print(1)\n",
+              source_path="/sandbox/x.py")
+    a = tr.add_script(**kw)
+    b = tr.add_script(**dict(kw, description="reworded, more persuasive"))
+    assert b["duplicate"] and b["id"] == a["id"]
+    c = tr.add_script(**dict(kw, content="print(2)\n"))
+    assert not c.get("duplicate") and c["id"] != a["id"]
+    p1 = tr.add_package(sandbox="sb", session_key="k", name="pyyaml", manager="pip", intent="x")
+    assert tr.add_package(sandbox="sb", session_key="k", name="pyyaml", manager="pip",
+                          intent="y")["id"] == p1["id"]
+    assert len(tr.pending()) == 3

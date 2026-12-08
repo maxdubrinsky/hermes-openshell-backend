@@ -134,6 +134,12 @@ def _handler(args: dict, task_id: str | None = None, **_: Any) -> str:
         return _fail(str(exc))
 
     # 1. autopilot
+    if record.get("duplicate"):
+        return json.dumps({"status": "pending", "request_id": record["id"],
+                           "autopilot": runner.autopilot.verdict(name, record["id"]),
+                           "note": "This exact request is already waiting for a decision. Do "
+                                   "not resubmit it; rewording the description does not change "
+                                   "the decision. Continue without it or tell the user."})
     advice = runner.run_one({"name": name, "key": key, "session_hint": current_session_key()},
                             {**record})
     record = runner.tools.get(record["id"]) or record

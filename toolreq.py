@@ -73,11 +73,29 @@ class ToolRequests:
 
     # ── creation ──────────────────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _same(a: dict, b: dict) -> bool:
+        keys = ("kind", "sandbox", "name") + (("sha256",) if b["kind"] == "script" else
+                                              ("manager",))
+        return all(a.get(k) == b.get(k) for k in keys)
+
     def _add(self, record: dict) -> dict:
+        """Store a new pending request, or return the identical one already pending in that
+        sandbox (marked ``duplicate``) so a resubmission does not queue a second card."""
         record = {"id": uuid.uuid4().hex[:12], "status": "pending", "created_at": _now(),
                   **record}
-        self.store.update(lambda d: d.setdefault("requests", {}).__setitem__(record["id"], record))
-        return record
+        found: dict = {}
+
+        def add(d: dict) -> None:
+            requests = d.setdefault("requests", {})
+            for existing in requests.values():
+                if existing.get("status") == "pending" and self._same(existing, record):
+                    found.update(existing)
+                    return
+            requests[record["id"]] = record
+
+        self.store.update(add)
+        return {**found, "duplicate": True} if found else record
 
     def add_package(self, *, sandbox: str, session_key: str, name: str, manager: str,
                     intent: str) -> dict:
