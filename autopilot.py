@@ -34,8 +34,12 @@ def aux_llm(messages: list[dict]) -> str:
 
 
 def session_context(home: Path, key: str) -> dict[str, str]:
-    """Title and latest user message of the session that owns *key* (best effort)."""
-    sid = session_id_from_key(key)
+    """Title and latest user message of the session that owns *key* (best effort).
+
+    *key* is a container key (``[profile:<p>:]session:<id>``) or a gateway session key
+    (``agent:<p>:local:dm:<id>``); either way the session id is its last ``:`` segment.
+    """
+    sid = session_id_from_key(key) or (key.rsplit(":", 1)[-1] if key and key != "default" else "")
     db = Path(home) / "state.db"
     if not sid or not db.exists():
         return {}
@@ -130,7 +134,8 @@ class Runner:
             existing = self.autopilot.verdict(sandbox, item_id)
             return existing if existing and existing.get("decision") else None
         try:
-            verdict = self.judge_item(sandbox, row.get("key") or "", item)
+            verdict = self.judge_item(sandbox, row.get("session_hint") or row.get("key") or "",
+                                      item)
         except Exception as exc:
             self.autopilot.release(sandbox, item_id)
             logger.warning("openshell autopilot: judging %s/%s failed: %s", sandbox, item_id, exc)

@@ -14,7 +14,7 @@ import logging
 from typing import Any
 
 from .grants import Advisor
-from .policy_tool import ask_operator, can_ask, runner_for, session_env
+from .policy_tool import ask_operator, can_ask, current_session_key, runner_for, session_env
 from .toolreq import INSTALL_HINTS, MANAGERS, MAX_SCRIPT_BYTES, public_view
 
 logger = logging.getLogger(__name__)
@@ -134,7 +134,8 @@ def _handler(args: dict, task_id: str | None = None, **_: Any) -> str:
         return _fail(str(exc))
 
     # 1. autopilot
-    advice = runner.run_one({"name": name, "key": key}, {**record})
+    advice = runner.run_one({"name": name, "key": key, "session_hint": current_session_key()},
+                            {**record})
     record = runner.tools.get(record["id"]) or record
     if record["status"] != "pending":
         return json.dumps(_result(record, sync_base))

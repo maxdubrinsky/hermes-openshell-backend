@@ -130,6 +130,16 @@ def runner_for(env):
         return None
 
 
+def current_session_key() -> str:
+    """The calling turn's session key (``agent:<profile>:...:<session id>``), or ``""``."""
+    try:
+        from approval import context as actx
+        key = actx.get_current_session_key(default="")
+    except Exception:
+        return ""
+    return key if key and key != "default" else ""
+
+
 def can_ask() -> bool:
     """Whether this turn has a human who can see a prompt."""
     try:
@@ -250,7 +260,8 @@ def _handler(args: dict, task_id: str | None = None, **_: Any) -> str:
                 "source": "agent", "hits_count": 0,
                 "endpoints": [{"host": rule["host"], "port": rule["port"], "layer": "L7",
                                "allows": [{"method": rule["method"], "path": rule["path"]}]}]}
-        advice = runner.run_one({"name": name, "key": getattr(env, "_key", "")}, item)
+        advice = runner.run_one({"name": name, "key": getattr(env, "_key", ""),
+                                 "session_hint": current_session_key()}, item)
         if advice and advice.get("applied"):
             if advice["decision"] == "approve":
                 return approved("autopilot", advice.get("reason", ""))
