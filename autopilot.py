@@ -7,6 +7,7 @@ Hermes, and only lazily, so the desktop backend and the CLI can import it cheapl
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sqlite3
@@ -28,9 +29,22 @@ JUDGE_TASK = "openshell_judge"
 def aux_llm(messages: list[dict]) -> str:
     """One call through Hermes' auxiliary client (``auxiliary.openshell_judge.*`` in config)."""
     from agent.auxiliary_client import call_llm, extract_content_or_reasoning
-    resp = call_llm(task=JUDGE_TASK, messages=messages, temperature=0, max_tokens=600,
+    resp = call_llm(task=JUDGE_TASK, messages=messages, temperature=0, max_tokens=1200,
                     timeout=90)
-    return extract_content_or_reasoning(resp, max_reasoning_chars=4000)
+    text = extract_content_or_reasoning(resp, max_reasoning_chars=4000)
+    if not text.strip():
+        try:
+            finish = resp.choices[0].finish_reason
+        except Exception:
+            finish = None
+        if finish == "content_filter":
+            # The provider's safety filter would not discuss the request: that is a signal,
+            # not an outage. Escalate with it rather than retrying.
+            return json.dumps({"decision": "escalate", "risk": "high",
+                               "reason": "The decision model's provider refused to judge this "
+                                         "request (content filter); treat it as suspicious."})
+        raise RuntimeError(f"empty reply (finish_reason={finish})")
+    return text
 
 
 def session_context(home: Path, key: str) -> dict[str, str]:
