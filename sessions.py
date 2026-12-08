@@ -129,8 +129,8 @@ class OpenShellCLI:
     def create(self, name: str, spec: SandboxSpec, *, labels: dict[str, str],
                annotations: dict[str, str], timeout: float) -> dict:
         args = ["sandbox", "create", "--name", name, "--from", spec.image,
-                "--detach", "--no-tty", "--no-auto-providers",
-                "--timeout", str(int(timeout)), "-o", "json"]
+                "--detach", "--no-tty", "--no-auto-providers", "-o", "json"]
+        # No --timeout: older CLIs (0.1.5) reject it, and _wait_ready enforces readiness anyway.
         if spec.policy:
             args += ["--policy", spec.policy]
         if spec.cpu:
