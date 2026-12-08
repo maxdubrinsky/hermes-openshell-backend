@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import time
 from typing import Any
 
 from .sessions import OpenShellError
@@ -91,10 +92,19 @@ class Advisor:
                 seen.append(line)
         return seen
 
-    def propose(self, operations: list[dict], intent: str) -> list[str]:
-        """Submit a proposal; returns accepted chunk ids or raises with the refusal reasons."""
-        submitted = self.curl_json("POST", "http://policy.local/v1/proposals",
-                                   {"intent_summary": intent[:300], "operations": operations})
+    def propose(self, operations: list[dict], intent: str, *, settle_seconds: float = 30) -> list[str]:
+        """Submit a proposal; returns accepted chunk ids or raises with the refusal reasons.
+
+        A sandbox created moments ago may still answer ``feature_disabled``: the advisor
+        setting reaches it asynchronously. That answer is retried for *settle_seconds*.
+        """
+        deadline = time.monotonic() + settle_seconds
+        while True:
+            submitted = self.curl_json("POST", "http://policy.local/v1/proposals",
+                                       {"intent_summary": intent[:300], "operations": operations})
+            if submitted.get("error") != "feature_disabled" or time.monotonic() > deadline:
+                break
+            time.sleep(3)
         if submitted.get("error") == "feature_disabled":
             raise OpenShellError("the policy advisor is disabled in this sandbox "
                                  "(agent_policy_proposals_enabled)")

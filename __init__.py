@@ -51,6 +51,7 @@ import shlex
 import shutil
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 from agent.terminal_env_provider import TerminalEnvironmentProvider
@@ -447,3 +448,11 @@ def register(ctx) -> None:
     # Package requests and reusable scripts (see tool_request_tool.py / toolreq.py).
     from .tool_request_tool import register_tools as register_tool_requests
     register_tool_requests(ctx)
+    # Agent-side instructions for both request tools ("openshell:sandbox-requests").
+    skill = Path(__file__).resolve().parent / "skills" / "sandbox-requests" / "SKILL.md"
+    if skill.is_file() and hasattr(ctx, "register_skill"):
+        try:
+            ctx.register_skill("sandbox-requests", skill,
+                               description="Use when a sandboxed command is denied or a tool is missing.")
+        except Exception as exc:  # an older Hermes or a name clash must not break the backend
+            logger.warning("openshell: could not register the sandbox-requests skill: %s", exc)
