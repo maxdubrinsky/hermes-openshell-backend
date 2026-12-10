@@ -26,6 +26,7 @@ Requests (network rules + tool requests, with autopilot verdicts)::
     GET  /tool-requests/{request_id}                 one tool request, script body included
     POST /tool-requests/{request_id}/approve
     POST /tool-requests/{request_id}/reject          {"reason": "..."}
+    POST /tool-requests/{request_id}/revoke          {"reason": "..."} (tool_access grants)
     GET  /tools                                      reviewed tool library + image backlog
     POST /tools/{tool_name}/revoke
 
@@ -248,6 +249,12 @@ def _tool_view(record: dict, verdicts: dict, *, with_content: bool = False) -> d
     out = _toolreq.public_view(record, with_content=with_content)
     if record["kind"] == "package":
         out["summary"] = f"{record['manager']} package {record['name']}"
+    elif record["kind"] == "tool_access":
+        tools = record.get("tools") or []
+        if record.get("scope") == "toolset" and len(tools) > 1:
+            out["summary"] = f"Hermes toolset {record['name']} ({len(tools)} tools)"
+        else:
+            out["summary"] = f"Hermes tool {record['name']}"
     else:
         out["summary"] = f"script tool {record['name']} ({record.get('size')} bytes)"
     out["verdict"] = verdicts.get(record["id"])
@@ -442,6 +449,23 @@ async def approve_tool(request_id: str) -> dict:
 async def reject_tool(request_id: str, body: dict = Body(default_factory=dict)) -> dict:
     reason = str((body or {}).get("reason") or "").strip()
     return await _call(_decide_tool, request_id, "reject", reason)
+
+
+def _revoke_grant(request_id: str, reason: str) -> dict:
+    runner = _runner()
+    record = runner.tools.get(request_id)
+    if record is None:
+        raise LookupError(f"no tool request {request_id}")
+    runner.fleet.require(record["sandbox"])
+    out = runner.tools.revoke_grant(request_id, actor="operator", reason=reason)
+    _attention_cache.clear()
+    return _toolreq.public_view(out)
+
+
+@router.post("/tool-requests/{request_id}/revoke")
+async def revoke_tool_grant(request_id: str, body: dict = Body(default_factory=dict)) -> dict:
+    reason = str((body or {}).get("reason") or "").strip()
+    return await _call(_revoke_grant, request_id, reason)
 
 
 @router.get("/tools")

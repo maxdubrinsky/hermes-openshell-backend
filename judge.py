@@ -161,6 +161,9 @@ def gate(item: dict, context: dict | None = None) -> dict[str, Any]:
     elif kind == "script":
         if int(item.get("size") or 0) > MAX_SCRIPT_AUTO_BYTES:
             notes.append(f"script is {item.get('size')} bytes (limit {MAX_SCRIPT_AUTO_BYTES})")
+    elif kind == "tool_access":
+        if not item.get("auto_approvable"):
+            notes.append("Hermes tool access runs outside the sandbox and requires operator approval")
     else:
         notes.append(f"unknown request kind {kind!r}")
     # de-duplicate, keep order
@@ -172,9 +175,9 @@ def gate(item: dict, context: dict | None = None) -> dict[str, Any]:
 # ── the model ───────────────────────────────────────────────────────────────────────────
 
 SYSTEM_PROMPT = """You review requests from an AI agent that works inside a locked-down sandbox.
-Each request asks to widen THIS ONE sandbox: a network rule, a package, or a script kept as a
-reusable tool. A grant applies to this sandbox only and can be revoked; it never changes other
-sandboxes or the base policy.
+Each request asks to widen THIS ONE sandbox: a network rule, a package, a script kept as a
+reusable tool, or session-scoped access to a disabled Hermes tool/toolset. A grant applies to
+this sandbox only and can be revoked; it never changes other sandboxes or the base policy.
 
 Decide exactly one:
 - "approve": plainly needed for the user's current task, low risk, and no broader than needed.
@@ -228,6 +231,12 @@ def describe(item: dict) -> dict[str, Any]:
                  "interpreter": item.get("interpreter"), "size": item.get("size"),
                  "requester_claim": _clip(item.get("description"), 400),
                  "script": _clip(item.get("content"), 12000)}
+    elif kind == "tool_access":
+        facts = {"kind": "Hermes tool access", "scope": item.get("scope"),
+                 "name": item.get("name"), "toolset": item.get("toolset"),
+                 "tools": item.get("tools") or [],
+                 "tool_summaries": item.get("tool_summaries") or [],
+                 "requester_claim": _clip(item.get("intent"), 400)}
     else:
         facts = {"kind": str(kind)}
     return facts

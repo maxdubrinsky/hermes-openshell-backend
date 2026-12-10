@@ -445,10 +445,14 @@ def register(ctx) -> None:
     # Sandbox -> host copies for MEDIA: delivery (see export_tool.py).
     from .export_tool import register_tools as register_export
     register_export(ctx)
-    # Package requests and reusable scripts (see tool_request_tool.py / toolreq.py).
+    # Package requests, reusable scripts, and session-scoped Hermes tool access
+    # (see tool_request_tool.py / toolreq.py).
     from .tool_request_tool import register_tools as register_tool_requests
     register_tool_requests(ctx)
-    # Agent-side instructions for both request tools ("openshell:sandbox-requests").
+    # Kanban safety gate: approve kanban_create, block kanban_unblock (see kanban_gate.py).
+    from .kanban_gate import register_kanban_gate
+    register_kanban_gate(ctx)
+    # Agent-side instructions for request tools and Kanban handoffs ("openshell:sandbox-requests").
     skill = Path(__file__).resolve().parent / "skills" / "sandbox-requests" / "SKILL.md"
     if skill.is_file() and hasattr(ctx, "register_skill"):
         try:

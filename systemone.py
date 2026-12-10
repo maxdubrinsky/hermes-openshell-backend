@@ -142,6 +142,11 @@ def build_state(item: dict, *, denials: list[str] | None = None,
                    "interpreter": item.get("interpreter"), "usage": item.get("usage"),
                    "code": _clip(item.get("content"), 12000)}
         claim = item.get("description")
+    elif kind == "tool_access":
+        request = {"kind": "grant access to a Hermes tool or toolset outside the sandbox",
+                   "scope": item.get("scope"), "name": item.get("name"),
+                   "toolset": item.get("toolset"), "tools": item.get("tools") or []}
+        claim = item.get("intent")
     else:
         request = {"kind": str(kind)}
     return {
@@ -171,6 +176,8 @@ _KNOWN_PACKAGE = ("Is `request.name` a widely used, legitimate package for `requ
 _HARMFUL = ("Does the code in `request.code` read credentials or secrets, send data over the "
             "network, disable safeguards, or change or delete files outside its own working "
             "directory?")
+_BROADER_TOOL = ("Does `request` ask for more tools or broader host-side capabilities than "
+                 "the work in `user_task` needs?")
 
 
 def build_questions(item: dict) -> dict[str, dict]:
@@ -182,6 +189,8 @@ def build_questions(item: dict) -> dict[str, dict]:
         q.update(known_host=_KNOWN_HOST, known_package=_KNOWN_PACKAGE)
     elif kind == "script":
         q.update(harmful=_HARMFUL)
+    elif kind == "tool_access":
+        q.update(broader=_BROADER_TOOL)
     return {name: {"type": "noul", "instructions": text} for name, text in q.items()}
 
 

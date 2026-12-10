@@ -199,3 +199,89 @@ def test_identical_pending_request_is_not_queued_twice(tmp_path):
     assert tr.add_package(sandbox="sb", session_key="k", name="pyyaml", manager="pip",
                           intent="y")["id"] == p1["id"]
     assert len(tr.pending()) == 3
+
+
+# ── tool_access (session-scoped Hermes tool grants) ─────────────────────────────────────
+
+def test_tool_access_grant_isolation_and_revoke(tmp_path):
+    tr = toolreq.ToolRequests(tmp_path)
+    rec = tr.add_tool_access(
+        sandbox="hx-a", session_key="session:s1", scope="toolset", name="browser",
+        toolset="browser", tools=["browser_exec", "browser_cdp"],
+        tool_summaries=[{"name": "browser_exec", "description": "Drive a real browser"}],
+        intent="Verify the deployed page renders.",
+    )
+    assert rec["kind"] == "tool_access" and rec["status"] == "pending"
+    assert not tr.is_tool_granted("hx-a", "browser_exec")
+
+    # Duplicate pending request returns the existing one.
+    dup = tr.add_tool_access(
+        sandbox="hx-a", session_key="session:s1", scope="toolset", name="browser",
+        toolset="browser", tools=["browser_exec", "browser_cdp"], intent="reworded",
+    )
+    assert dup["duplicate"] and dup["id"] == rec["id"]
+
+    # Approval activates grant ONLY for hx-a, never hx-b.
+    approved = tr.decide(rec["id"], "approve", actor="operator")
+    assert approved["status"] == "approved"
+    assert approved["effect"]["granted_tools"] == ["browser_exec", "browser_cdp"]
+    assert tr.is_tool_granted("hx-a", "browser_exec")
+    assert tr.is_tool_granted("hx-a", "browser_cdp")
+    assert not tr.is_tool_granted("hx-b", "browser_exec")
+    assert len(tr.active_tool_grants("hx-a")) == 1
+
+    # Revocation takes effect immediately.
+    revoked = tr.revoke_grant(rec["id"], actor="operator", reason="done browsing")
+    assert revoked["status"] == "revoked" and revoked["revoke_reason"] == "done browsing"
+    assert not tr.is_tool_granted("hx-a", "browser_exec")
+    assert tr.active_tool_grants("hx-a") == []
+
+    # Revoking again fails cleanly.
+    try:
+        tr.revoke_grant(rec["id"], actor="operator")
+        raise AssertionError("revoking a non-approved grant must fail")
+    except ValueError:
+        pass
+
+
+def test_tool_access_validation(tmp_path):
+    tr = toolreq.ToolRequests(tmp_path)
+    for kwargs in (
+        {"scope": "global"},
+        {"name": "bad name!"},
+        {"tools": []},
+        {"intent": "   "},
+    ):
+        base = dict(sandbox="hx-a", session_key="", scope="tool", name="image_generate",
+                    tools=["image_generate"], intent="make a chart")
+        base.update(kwargs)
+        try:
+            tr.add_tool_access(**base)
+            raise AssertionError(f"accepted {kwargs}")
+        except ValueError:
+            pass
+
+
+def test_gate_and_systemone_for_tool_access():
+    item = {
+        "kind": "tool_access", "id": "t1", "sandbox": "hx-a", "scope": "toolset",
+        "name": "browser", "toolset": "browser", "tools": ["browser_exec"],
+        "intent": "inspect page", "auto_approvable": False,
+    }
+    # Deterministic gate blocks auto-approval by default.
+    g = judge.gate(item)
+    assert not g["may_approve"] and g["notes"]
+    # Even if an LLM says approve, combine escalates it to the operator.
+    v = judge.evaluate(item, lambda _m: json.dumps({"decision": "approve", "risk": "low", "reason": "needed"}))
+    assert v["decision"] == "escalate"
+    # Opt-in allowlist permits auto-approval.
+    g2 = judge.gate({**item, "auto_approvable": True})
+    assert g2["may_approve"]
+
+    # System One questions & state handle tool_access cleanly.
+    s1 = importlib.import_module(f"{_PKG}.systemone")
+    st = s1.build_state(item, context={"title": "check UI", "user_message": "open the page"})
+    assert st["request"]["name"] == "browser" and st["requester_claim"] == "inspect page"
+    qs = s1.build_questions(item)
+    assert set(qs) == {"needed", "exfiltration", "broader"}
+

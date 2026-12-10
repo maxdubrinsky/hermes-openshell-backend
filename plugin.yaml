@@ -1,7 +1,7 @@
 name: openshell
 label: OpenShell sandbox
 kind: backend
-version: 0.4.0
+version: 0.5.0
 author: Max Dubrinsky
 description: >
   OpenShell sandbox terminal backend: the terminal, file and code tools run
@@ -10,9 +10,10 @@ description: >
   (`terminal.openshell_sandbox`) or one sandbox per session created from an
   image (`terminal.openshell_image`), with TTL reaping, attachment sync into
   the sandbox, a sandbox_export tool for MEDIA delivery, and `hermes openshell`
-  list/prune/rm/upload/download. Agents ask for network rules, packages and
-  reusable scripts; an optional per-sandbox decision model (autopilot) and a
-  desktop sidebar answer them.
+  list/prune/rm/upload/download. Agents ask for network rules, packages,
+  reusable scripts, and session-scoped Hermes tool access; a pre_tool_call
+  hook gates kanban_create and blocks kanban_unblock; an optional per-sandbox
+  decision model (autopilot) and a desktop sidebar answer requests.
 requires_hermes: ">=0.22.5"
-provides_tools: [sandbox_request_access, sandbox_request_tool, sandbox_export]
-provides_hooks: []
+provides_tools: [sandbox_request_access, sandbox_request_tool, sandbox_use_tool, sandbox_export]
+provides_hooks: [pre_tool_call]

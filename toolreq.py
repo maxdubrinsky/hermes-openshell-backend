@@ -29,11 +29,13 @@ from typing import Any, Callable
 
 from .store import LockedJSON
 
-KINDS = ("package", "script")
-STATUSES = ("pending", "approved", "rejected")
+KINDS = ("package", "script", "tool_access")
+STATUSES = ("pending", "approved", "rejected", "revoked")
 MANAGERS = ("pip", "uv", "npm", "apt", "other")
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._+-]{0,63}$")
 TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,40}$")
+TOOL_ACCESS_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$")
+TOOL_ACCESS_SCOPES = ("tool", "toolset")
 INTERPRETERS = ("bash", "sh", "python3", "node")
 MAX_SCRIPT_BYTES = 64 * 1024
 MAX_REASON = 500
@@ -75,8 +77,12 @@ class ToolRequests:
 
     @staticmethod
     def _same(a: dict, b: dict) -> bool:
-        keys = ("kind", "sandbox", "name") + (("sha256",) if b["kind"] == "script" else
-                                              ("manager",))
+        if b["kind"] == "script":
+            keys = ("kind", "sandbox", "name", "sha256")
+        elif b["kind"] == "tool_access":
+            keys = ("kind", "sandbox", "scope", "name")
+        else:
+            keys = ("kind", "sandbox", "name", "manager")
         return all(a.get(k) == b.get(k) for k in keys)
 
     def _add(self, record: dict) -> dict:
@@ -130,6 +136,45 @@ class ToolRequests:
                           "source_path": source_path, "content": content,
                           "size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
 
+    def add_tool_access(self, *, sandbox: str, session_key: str, scope: str, name: str,
+                        tools: list[str], intent: str, toolset: str = "",
+                        tool_summaries: list[dict[str, str]] | None = None,
+                        auto_approvable: bool = False) -> dict:
+        scope = str(scope or "").strip().lower()
+        name = str(name or "").strip()
+        if scope not in TOOL_ACCESS_SCOPES:
+            raise ValueError(f"scope must be one of {', '.join(TOOL_ACCESS_SCOPES)}")
+        if not TOOL_ACCESS_NAME_RE.match(name):
+            raise ValueError("tool/toolset name must be a plain identifier")
+        clean_tools: list[str] = []
+        for t in tools or []:
+            ts = str(t or "").strip()
+            if ts and ts not in clean_tools:
+                clean_tools.append(ts)
+        if not clean_tools:
+            raise ValueError("tools must list at least one concrete tool name")
+        if not str(intent or "").strip():
+            raise ValueError("intent is required: it is what the reviewer reads")
+        summaries = []
+        for row in (tool_summaries or [])[:30]:
+            if isinstance(row, dict) and row.get("name"):
+                summaries.append({
+                    "name": str(row["name"]).strip(),
+                    "description": str(row.get("description") or "").strip()[:200],
+                })
+        return self._add({
+            "kind": "tool_access",
+            "sandbox": sandbox,
+            "session_key": session_key,
+            "scope": scope,
+            "name": name,
+            "toolset": str(toolset or "").strip(),
+            "tools": clean_tools,
+            "tool_summaries": summaries,
+            "intent": str(intent).strip()[:400],
+            "auto_approvable": bool(auto_approvable),
+        })
+
     # ── reads ─────────────────────────────────────────────────────────────────────────
 
     def all(self) -> list[dict]:
@@ -146,6 +191,44 @@ class ToolRequests:
 
     def pending(self) -> list[dict]:
         return [r for r in self.all() if r.get("status") == "pending"]
+
+    def active_tool_grants(self, sandbox: str) -> list[dict]:
+        """Approved, unrevoked ``tool_access`` grants for *sandbox*."""
+        return [r for r in self.for_sandbox(sandbox, status="approved")
+                if r.get("kind") == "tool_access"]
+
+    def granted_tools(self, sandbox: str) -> set[str]:
+        """Concrete Hermes tool names currently granted to *sandbox*."""
+        out: set[str] = set()
+        for r in self.active_tool_grants(sandbox):
+            out.update(str(t) for t in (r.get("tools") or []) if t)
+        return out
+
+    def is_tool_granted(self, sandbox: str, tool_name: str) -> bool:
+        return bool(tool_name) and tool_name in self.granted_tools(sandbox)
+
+    def revoke_grant(self, request_id: str, *, actor: str, reason: str = "") -> dict:
+        """Revoke an approved ``tool_access`` grant immediately."""
+        record = self.get(request_id)
+        if record is None:
+            raise LookupError(f"no tool request {request_id}")
+        if record.get("kind") != "tool_access":
+            raise ValueError(f"request {request_id} is a {record.get('kind')!r}, not tool_access")
+        if record.get("status") != "approved":
+            raise ValueError(f"request {request_id} is {record.get('status')!r}, not approved")
+        reason = str(reason or "").strip()[:MAX_REASON]
+        updated = {**record, "status": "revoked", "revoked_at": _now(),
+                   "revoked_by": actor, "revoke_reason": reason}
+
+        def mutate(d: dict) -> None:
+            reqs = d.setdefault("requests", {})
+            cur = reqs.get(request_id) or {}
+            if cur.get("status") != "approved":
+                raise ValueError(f"request {request_id} is {cur.get('status')!r}, not approved")
+            reqs[request_id] = updated
+
+        self.store.update(mutate)
+        return updated
 
     # ── decisions ─────────────────────────────────────────────────────────────────────
 
@@ -168,6 +251,9 @@ class ToolRequests:
         if action == "approve":
             if record["kind"] == "script":
                 effect = self._install_script(record)
+            elif record["kind"] == "tool_access":
+                effect = {"granted_tools": list(record.get("tools") or []),
+                          "scope": record.get("scope"), "name": record.get("name")}
             else:
                 effect = self._approve_package(record, grant)
         updated = {**record, "status": "approved" if action == "approve" else "rejected",

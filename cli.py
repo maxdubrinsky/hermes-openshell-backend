@@ -212,9 +212,11 @@ def _requests_cmd(cmd: str, args, cfg: dict, manager) -> int:
             shown += 1
         for r in tools:
             v = verdicts.get(r["id"]) or {}
-            print(f"  {r['kind']:<5}{r['id']}  {r['name']}  "
-                  f"{r.get('manager') or r.get('interpreter') or ''}"
-                  + (f"\n       verdict: {v.get('decision')} - {v.get('reason')}" if v.get("decision") else ""))
+            detail = r.get("manager") or r.get("interpreter") or (
+                f"{r.get('scope')} ({len(r.get('tools') or [])} tools)" if r.get("kind") == "tool_access" else ""
+            )
+            print(f"  {r['kind']:<11} {r['id']}  {r['name']}  {detail}"
+                  + (f"\n              verdict: {v.get('decision')} - {v.get('reason')}" if v.get("decision") else ""))
             shown += 1
     if not shown:
         print("No pending requests.")

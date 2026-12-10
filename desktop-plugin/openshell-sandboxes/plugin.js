@@ -93,6 +93,7 @@ const api = {
   setMode: (name, mode) => post(`/sandboxes/${enc(name)}/autopilot`, { mode }, REQUEST_TIMEOUT_MS),
   judge: (name, id) => post(`/sandboxes/${enc(name)}/judge/${enc(id)}`, {}, DECIDE_TIMEOUT_MS),
   revokeTool: name => post(`/tools/${enc(name)}/revoke`, {}, REQUEST_TIMEOUT_MS),
+  revokeGrant: (id, reason) => post(`/tool-requests/${enc(id)}/revoke`, { reason: reason || '' }, REQUEST_TIMEOUT_MS),
   decide(req, action, reason) {
     if (req.kind === 'network') {
       return post(`/sandboxes/${enc(req.sandbox)}/rules/${enc(req.id)}/${action}`,
@@ -108,7 +109,7 @@ function invalidate(queryClient) {
 
 // ── small pieces ────────────────────────────────────────────────────────────────────────
 
-const KIND_ICON = { network: 'globe', package: 'package', script: 'file-code' }
+const KIND_ICON = { network: 'globe', package: 'package', script: 'file-code', tool_access: 'tools' }
 
 const muted = { color: 'var(--ui-text-tertiary, var(--ui-text-secondary))' }
 const small = { fontSize: '0.6875rem', lineHeight: '1rem' }
@@ -124,7 +125,8 @@ function ago(ts) {
 }
 
 function StatusBadge({ status }) {
-  const variant = status === 'approved' ? 'success' : status === 'rejected' ? 'destructive' : 'warn'
+  const variant =
+    status === 'approved' ? 'success' : status === 'rejected' ? 'destructive' : status === 'revoked' ? 'muted' : 'warn'
   return h(Badge, { size: 'xs', variant }, status || 'unknown')
 }
 
@@ -190,6 +192,10 @@ function requestDetail(req) {
       .filter(Boolean)
       .join(' · ')
   }
+  if (req.kind === 'tool_access') {
+    const toolList = req.tools && req.tools.length ? `tools: ${req.tools.join(', ')}` : ''
+    return [req.intent, toolList, 'this sandbox only'].filter(Boolean).join(' · ')
+  }
   return [req.description, req.usage ? `usage: ${req.usage}` : '', req.source_path]
     .filter(Boolean)
     .join(' · ')
@@ -241,7 +247,11 @@ function RequestCard({ req }) {
   const approve = () => run('approve', () => api.decide(req, 'approve'))
   const reject = () =>
     run('reject', async () => {
-      await api.decide(req, 'reject', reason.trim() || 'Rejected from the sandbox sidebar.')
+      if (req.kind === 'tool_access' && req.status === 'approved') {
+        await api.revokeGrant(req.id, reason.trim() || 'Revoked from the sandbox sidebar.')
+      } else {
+        await api.decide(req, 'reject', reason.trim() || 'Rejected from the sandbox sidebar.')
+      }
       setRejecting(false)
       setReason('')
     })
@@ -259,7 +269,7 @@ function RequestCard({ req }) {
           h(Codicon, { name: 'sparkle', size: '0.75rem' }), busy === 'judge' ? 'Judging…' : 'Ask autopilot')
       )
     )
-  } else if (req.kind === 'network' && req.status === 'approved') {
+  } else if ((req.kind === 'network' || req.kind === 'tool_access') && req.status === 'approved') {
     actions.push(h(Button, { key: 'rv', size: 'xs', variant: 'ghost', disabled: Boolean(busy), onClick: () => setRejecting(!rejecting) }, 'Revoke'))
   } else if (req.kind === 'network' && req.status === 'rejected') {
     actions.push(h(Button, { key: 'ra', size: 'xs', variant: 'ghost', disabled: Boolean(busy), onClick: approve }, 'Allow anyway'))
@@ -289,6 +299,9 @@ function RequestCard({ req }) {
       ? h('div', { style: { ...small, wordBreak: 'break-word' } }, `“${req.rationale}”`)
       : null,
     !pending && req.reason ? h('div', { style: { ...small, ...muted } }, `${req.decided_by || 'decided'}: ${req.reason}`) : null,
+    req.status === 'revoked' && req.revoke_reason
+      ? h('div', { style: { ...small, ...muted } }, `revoked (${req.revoked_by || 'operator'}): ${req.revoke_reason}`)
+      : null,
     h(VerdictLine, { verdict: req.verdict }),
     showCode ? h(ScriptBody, { req }) : null,
     rejecting
@@ -521,6 +534,7 @@ function notifiable(item) {
 
 function itemTitle(item) {
   if (item.kind === 'network') return item.source === 'draft' ? 'Blocked connection' : 'Network request'
+  if (item.kind === 'tool_access') return 'Tool access request'
   return item.kind === 'package' ? 'Package request' : 'Keep a script as a tool?'
 }
 

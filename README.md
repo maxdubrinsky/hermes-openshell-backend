@@ -71,6 +71,9 @@ terminal:
   openshell_autopilot: "off"      # default decision-model mode per sandbox: off | advise | auto
   openshell_autopilot_reject: true  # false: the model may only approve or escalate
   openshell_judge_model: ""       # set to judge with a /v1/systemone decision model (see Autopilot)
+  openshell_kanban_gate: true     # gate kanban_create (approve) and block kanban_unblock
+  openshell_blocked_tool_requests: []   # extra Hermes tool/toolset names disallowed in tool_access
+  openshell_auto_approve_toolsets: []   # tool/toolset names autopilot may auto-approve (default: none)
   container_cpu: 4                # --cpu
   container_memory: 16384         # --memory, in MB
   container_persistent: true      # false deletes the session's sandbox on cleanup
@@ -178,18 +181,32 @@ If the policy makes `/` read-only, OpenShell can't install its built-in agent gu
 supervisor logs `Read-only file system`) unless the image already has
 `/etc/openshell/skills`.
 
-## Tool requests
+## Tool requests and Hermes tool access
 
-`sandbox_request_tool` (toolset `sandbox_tools`) has two kinds:
+`sandbox_request_tool` and `sandbox_use_tool` (toolset `sandbox_tools`) cover three kinds:
 
 | Kind | Approval does |
 |---|---|
 | `package` (`pip`, `uv`, `npm`) | Grants that sandbox GET/HEAD on the registry for the package manager's own binaries, so the agent installs the package under its home. Also adds it to the image backlog. |
 | `package` (`apt`, `other`) | Adds it to the image backlog only. |
 | `script` | Copies the reviewed bytes (sha256-pinned) into `<home>/openshell/tools/<name>/`. Every sandbox of the profile gets the library under `<sync_base>/tools/`, with an `INDEX.md`. Edits in a sandbox never change the library copy. |
+| `tool_access` | Grants THIS sandbox session-scoped access to a disabled Hermes tool or toolset (`browser`, `image_gen`, `tts`, etc.), revocable anytime from the sidebar without touching `config.yaml`. The agent discovers disabled tools with `sandbox_use_tool(action="available")` and invokes granted tools immediately with `sandbox_use_tool(action="call", ...)` (no restart, no prompt-cache break). |
 
-Requests go through the same autopilot, chat card and sidebar as network rules. The
-library sync rides the attachment sync, so it needs `openshell_sync: true`.
+Requests go through the same autopilot, chat card and sidebar as network rules. Because
+`tool_access` runs outside the sandbox, the deterministic gate requires operator approval
+unless a toolset is listed in `openshell_auto_approve_toolsets`. The library sync rides the
+attachment sync, so script libraries need `openshell_sync: true`.
+
+## Kanban gate
+
+When the built-in `kanban` toolset is enabled on a sandboxed profile so agents can schedule
+work on unsandboxed profiles (such as `host`), the plugin's `pre_tool_call` hook
+(`kanban_gate.py`, enabled by default via `openshell_kanban_gate: true`):
+
+- blocks `kanban_unblock` unconditionally
+- validates `kanban_create` assignees against profiles on disk and routes every
+  `kanban_create` through the human-approval gate with a per-task `rule_key` (assignee +
+  title/body digest), failing closed in unattended runs
 
 ## Autopilot
 
@@ -303,8 +320,9 @@ variables across calls.
 | `__init__.py` | The terminal backend: config, environment (including file sync), provider |
 | `cli.py` | `hermes openshell` subcommands |
 | `policy_tool.py` | The `sandbox_request_access` tool and the shared card/session plumbing |
-| `tool_request_tool.py` | The `sandbox_request_tool` tool |
-| `toolreq.py` | Tool requests, the script library and the image backlog (no Hermes imports) |
+| `tool_request_tool.py` | The `sandbox_request_tool` and `sandbox_use_tool` broker tools |
+| `toolreq.py` | Tool requests, session-scoped grants, the script library and the image backlog (no Hermes imports) |
+| `kanban_gate.py` | `pre_tool_call` gate for `kanban_create` (approve) and `kanban_unblock` (block) |
 | `judge.py` | Autopilot gate, prompt, verdict parsing, per-sandbox mode and ledger (no Hermes imports) |
 | `systemone.py` | `/v1/systemone` client, questions and thresholds for decision-model judges (no Hermes imports) |
 | `autopilot.py` | Runs the judge with Hermes' auxiliary model and applies verdicts |
