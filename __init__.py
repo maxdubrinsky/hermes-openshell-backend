@@ -30,6 +30,12 @@ File transfer::
     openshell_sync: true              # mirror attachments/images/pastes/caches into the sandbox
     openshell_sync_base: /sandbox/.hermes
 
+Requests and autopilot (judge.py, autopilot.py)::
+
+    openshell_autopilot: off          # default mode per sandbox: off | advise | auto
+    openshell_autopilot_reject: true  # may the decision model reject (else it escalates)
+    # model: auxiliary.openshell_judge.{provider,model} (Hermes auxiliary config)
+
 ``sandbox_export`` (export_tool.py) copies a sandbox file out for ``MEDIA:`` delivery;
 ``hermes openshell upload/download`` move files for the operator.
 
@@ -45,6 +51,7 @@ import shlex
 import shutil
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 from agent.terminal_env_provider import TerminalEnvironmentProvider
@@ -195,6 +202,18 @@ def _file_sync_manager_cls():
     return FileSyncManager
 
 
+def _sync_entry_cls():
+    try:
+        from terminal_backends.file_sync import SyncEntry
+        return SyncEntry
+    except ImportError:
+        try:
+            from tools.environments.file_sync import SyncEntry
+            return SyncEntry
+        except ImportError:
+            return None
+
+
 def _spec(cfg: dict, cc: dict, image: str) -> SandboxSpec:
     cpu = cc.get("container_cpu")
     memory = cc.get("container_memory")
@@ -217,11 +236,22 @@ def _spec(cfg: dict, cc: dict, image: str) -> SandboxSpec:
     )
 
 
-def _sync_files(base: str) -> list[tuple[str, str]]:
-    """``(host_path, sandbox_path)`` for every file in the profile's staging/cache dirs."""
+def _sync_files(base: str) -> list[Any]:
+    """Files in the profile's staging/cache dirs plus the profile's reviewed tool library
+    (``toolreq.py``) under ``<base>/tools/``. Returns ``SyncEntry`` records when Hermes
+    provides the type, falling back to ``(host_path, sandbox_path)`` pairs on older cores."""
     from terminal_backends.credential_files import iter_cache_files
-    return [(e["host_path"], e["container_path"]) for e in iter_cache_files(container_base=base)
-            if not os.path.basename(e["host_path"]).startswith(_NO_SYNC_PREFIXES)]
+    pairs = [(e["host_path"], e["container_path"]) for e in iter_cache_files(container_base=base)
+             if not os.path.basename(e["host_path"]).startswith(_NO_SYNC_PREFIXES)]
+    try:
+        from .toolreq import ToolRequests
+        pairs += ToolRequests(get_hermes_home() / "openshell").sync_entries(base)
+    except Exception as exc:  # the library is optional; attachments must still sync
+        logger.debug("openshell: tool library not synced: %s", exc)
+    entry_cls = _sync_entry_cls()
+    if entry_cls is not None:
+        return [entry_cls(host, remote) for host, remote in pairs]
+    return pairs
 
 
 class OpenShellEnvironment(BaseEnvironment):
@@ -431,3 +461,18 @@ def register(ctx) -> None:
     # Sandbox -> host copies for MEDIA: delivery (see export_tool.py).
     from .export_tool import register_tools as register_export
     register_export(ctx)
+    # Package requests, reusable scripts, and session-scoped Hermes tool access
+    # (see tool_request_tool.py / toolreq.py).
+    from .tool_request_tool import register_tools as register_tool_requests
+    register_tool_requests(ctx)
+    # Kanban safety gate: approve kanban_create, block kanban_unblock (see kanban_gate.py).
+    from .kanban_gate import register_kanban_gate
+    register_kanban_gate(ctx)
+    # Agent-side instructions for request tools and Kanban handoffs ("openshell:sandbox-requests").
+    skill = Path(__file__).resolve().parent / "skills" / "sandbox-requests" / "SKILL.md"
+    if skill.is_file() and hasattr(ctx, "register_skill"):
+        try:
+            ctx.register_skill("sandbox-requests", skill,
+                               description="Use when a sandboxed command is denied or a tool is missing.")
+        except Exception as exc:  # an older Hermes or a name clash must not break the backend
+            logger.warning("openshell: could not register the sandbox-requests skill: %s", exc)

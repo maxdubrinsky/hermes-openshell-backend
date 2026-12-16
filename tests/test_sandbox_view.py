@@ -81,7 +81,9 @@ def test_parse_rules_fields_and_nesting():
     assert a["chunk_id"] == "5e3a1933-4c30-4ce7-8690-a104305a1303"
     assert a["status"] == "pending" and a["rule"] == "allow_provider_local_443"
     assert a["prover"] == "no new findings"
-    assert a["endpoints"] == [{"host": "provider.local", "port": 443, "layer": "L4"}]
+    assert a["endpoints"] == [{"host": "provider.local", "port": 443, "layer": "L4",
+                               "layer_detail": "L4", "allows": [], "access": ""}]
+    assert a["source"] == "draft"
     assert a["binaries"] == ["/usr/bin/curl"] and a["confidence_pct"] == 65 and a["hits_count"] == 0
     assert b["hits_count"] == 6 and b["first_seen"] == "2026-12-03 21:43:55"
     assert b["last_seen"] == "2026-12-03 21:54:09"
@@ -126,6 +128,42 @@ def test_validation():
         raise AssertionError(f"accepted {bad!r}")
     assert sv.session_id_from_key("session:20261203_203843_517d62") == "20261203_203843_517d62"
     assert sv.session_id_from_key("default") == ""
+    assert sv.session_id_from_key("profile:sandbox:session:20261207_203716_04b5d0") == \
+        "20261207_203716_04b5d0"
+    key = "session:agent:main:local:dm:local-3d5a12"
+    assert sv.session_id_from_key(key) == "local-3d5a12"
+    assert sv.session_id_from_key("profile:sandbox:" + key) == "local-3d5a12"
+
+
+L7_RULES = """Network Rules:  (version 1, 1 chunk)
+
+  Chunk: 9c91f9b0-7651-4591-acc2-31644e933f8a
+  Status: pending
+  Rule: agent_api_github_com_get
+  Binary: /usr/bin/curl
+  Confidence: 75%
+  Rationale: read jq releases
+  Prover: prover: no new findings
+  Candidate: 3123b595f68b
+  Endpoints: api.github.com:443 [L7 rest, allow GET /repos/jqlang/jq/**], pypi.org:443 [L4]
+  Binaries: /usr/bin/curl
+"""
+
+
+def test_parse_l7_endpoints():
+    (chunk,) = sv.parse_rules(L7_RULES)["chunks"]
+    gh, pypi = chunk["endpoints"]
+    assert gh["host"] == "api.github.com" and gh["port"] == 443 and gh["layer"] == "L7"
+    assert gh["allows"] == [{"method": "GET", "path": "/repos/jqlang/jq/**"}]
+    assert pypi == {"host": "pypi.org", "port": 443, "layer": "L4", "layer_detail": "L4",
+                    "allows": [], "access": ""}
+    assert chunk["source"] == "agent"
+
+
+def test_parse_read_only_draft():
+    (ep,) = sv.parse_endpoints("pypi.org:443 [L7 rest, access=read-only]")
+    assert ep["layer"] == "L7" and ep["access"] == "read-only"
+    assert {a["method"] for a in ep["allows"]} == {"GET", "HEAD", "OPTIONS"}
 
 
 class FakeCLI:
