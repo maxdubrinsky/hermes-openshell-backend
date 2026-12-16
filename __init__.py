@@ -202,6 +202,18 @@ def _file_sync_manager_cls():
     return FileSyncManager
 
 
+def _sync_entry_cls():
+    try:
+        from terminal_backends.file_sync import SyncEntry
+        return SyncEntry
+    except ImportError:
+        try:
+            from tools.environments.file_sync import SyncEntry
+            return SyncEntry
+        except ImportError:
+            return None
+
+
 def _spec(cfg: dict, cc: dict, image: str) -> SandboxSpec:
     cpu = cc.get("container_cpu")
     memory = cc.get("container_memory")
@@ -224,18 +236,22 @@ def _spec(cfg: dict, cc: dict, image: str) -> SandboxSpec:
     )
 
 
-def _sync_files(base: str) -> list[tuple[str, str]]:
-    """``(host_path, sandbox_path)`` for every file in the profile's staging/cache dirs,
-    plus the profile's reviewed tool library (``toolreq.py``) under ``<base>/tools/``."""
+def _sync_files(base: str) -> list[Any]:
+    """Files in the profile's staging/cache dirs plus the profile's reviewed tool library
+    (``toolreq.py``) under ``<base>/tools/``. Returns ``SyncEntry`` records when Hermes
+    provides the type, falling back to ``(host_path, sandbox_path)`` pairs on older cores."""
     from terminal_backends.credential_files import iter_cache_files
-    files = [(e["host_path"], e["container_path"]) for e in iter_cache_files(container_base=base)
+    pairs = [(e["host_path"], e["container_path"]) for e in iter_cache_files(container_base=base)
              if not os.path.basename(e["host_path"]).startswith(_NO_SYNC_PREFIXES)]
     try:
         from .toolreq import ToolRequests
-        files += ToolRequests(get_hermes_home() / "openshell").sync_entries(base)
+        pairs += ToolRequests(get_hermes_home() / "openshell").sync_entries(base)
     except Exception as exc:  # the library is optional; attachments must still sync
         logger.debug("openshell: tool library not synced: %s", exc)
-    return files
+    entry_cls = _sync_entry_cls()
+    if entry_cls is not None:
+        return [entry_cls(host, remote) for host, remote in pairs]
+    return pairs
 
 
 class OpenShellEnvironment(BaseEnvironment):
